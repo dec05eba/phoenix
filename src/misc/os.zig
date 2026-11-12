@@ -132,11 +132,16 @@ pub fn clock_getres(clock_id: posix.clockid_t) posix.timespec {
     return ts;
 }
 
-pub fn listen_unix_socket(path: []const u8) Error!posix.socket_t {
+fn unix_socket_address(path: []const u8) Error!posix.sockaddr.un {
     var address = posix.sockaddr.un{ .path = @splat(0) };
     if (path.len >= address.path.len)
         return error.Unexpected;
     @memcpy(address.path[0..path.len], path);
+    return address;
+}
+
+pub fn listen_unix_socket(path: []const u8) Error!posix.socket_t {
+    const address = try unix_socket_address(path);
 
     const socket: posix.socket_t = @intCast(try posix_syscall(system.socket, .{ posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0 }));
     errdefer close(socket);
@@ -146,6 +151,74 @@ pub fn listen_unix_socket(path: []const u8) Error!posix.socket_t {
     return socket;
 }
 
+fn connect_unix_socket(path: []const u8) Error!posix.socket_t {
+    const address = try unix_socket_address(path);
+
+    const socket: posix.socket_t = @intCast(try posix_syscall(system.socket, .{ posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0 }));
+    errdefer close(socket);
+
+    _ = try posix_syscall(system.connect, .{ socket, @as(*const posix.sockaddr, @ptrCast(&address)), @as(posix.socklen_t, @sizeOf(posix.sockaddr.un)) });
+    return socket;
+}
+
 pub fn accept(socket: posix.socket_t) Error!posix.socket_t {
     return @intCast(try linux_syscall(linux.accept4, .{ socket, null, null, linux.SOCK.CLOEXEC }));
+}
+
+pub fn accept_pending_connections(
+    listen_socket: posix.socket_t,
+    context: anytype,
+    comptime on_accepted: fn (@TypeOf(context), posix.socket_t) void,
+) Error!void {
+    while (true) {
+        const socket = accept(listen_socket) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        on_accepted(context, socket);
+    }
+}
+
+test "accept_pending_connections accepts every connection of one edge triggered wakeup" {
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "\x00phoenix-test-accept-{d}", .{linux.getpid()});
+
+    const listen_socket = try listen_unix_socket(path);
+    defer close(listen_socket);
+
+    const epoll_fd = try epoll_create1(linux.EPOLL.CLOEXEC);
+    defer close(epoll_fd);
+
+    var listen_event = linux.epoll_event{
+        .events = linux.EPOLL.IN | linux.EPOLL.ET,
+        .data = .{ .fd = listen_socket },
+    };
+    try epoll_ctl(epoll_fd, linux.EPOLL.CTL_ADD, listen_socket, &listen_event);
+
+    const AcceptCounter = struct {
+        count: usize = 0,
+
+        fn on_accepted(self: *@This(), socket: posix.socket_t) void {
+            close(socket);
+            self.count += 1;
+        }
+    };
+    var counter = AcceptCounter{};
+    var events: [4]linux.epoll_event = undefined;
+
+    const client1 = try connect_unix_socket(path);
+    defer close(client1);
+    const client2 = try connect_unix_socket(path);
+    defer close(client2);
+
+    try std.testing.expectEqual(1, epoll_wait(epoll_fd, &events, 1000));
+    try accept_pending_connections(listen_socket, &counter, AcceptCounter.on_accepted);
+    try std.testing.expectEqual(2, counter.count);
+
+    const client3 = try connect_unix_socket(path);
+    defer close(client3);
+
+    try std.testing.expectEqual(1, epoll_wait(epoll_fd, &events, 1000));
+    try accept_pending_connections(listen_socket, &counter, AcceptCounter.on_accepted);
+    try std.testing.expectEqual(3, counter.count);
 }

@@ -300,15 +300,8 @@ pub fn run(self: *Self) !void {
                     self.running = false;
                 }
             } else if (epoll_event.data.fd == self.listen_socket) {
-                const client_socket = phx.os.accept(self.listen_socket) catch |err| {
+                phx.os.accept_pending_connections(self.listen_socket, self, on_client_accepted) catch |err| {
                     std.log.err("Connection from client failed, error: {s}", .{@errorName(err)});
-                    continue;
-                };
-
-                std.log.info("Client connected: {d}, waiting for client connection setup", .{client_socket});
-
-                _ = self.add_client(client_socket) catch |err| {
-                    std.log.err("Failed to add client: {d}, disconnecting client. Error: {s}", .{ client_socket, @errorName(err) });
                 };
             } else if (epoll_event.events & std.os.linux.EPOLL.IN != 0) {
                 var client = self.client_manager.get_client_by_fd(epoll_event.data.fd) orelse {
@@ -358,6 +351,14 @@ pub fn run(self: *Self) !void {
             }
         }
     }
+}
+
+fn on_client_accepted(self: *Self, client_socket: std.posix.socket_t) void {
+    std.log.info("Client connected: {d}, waiting for client connection setup", .{client_socket});
+
+    _ = self.add_client(client_socket) catch |err| {
+        std.log.err("Failed to add client: {d}, disconnecting client. Error: {s}", .{ client_socket, @errorName(err) });
+    };
 }
 
 /// Takes ownership of |socket|, it's closed on failure
