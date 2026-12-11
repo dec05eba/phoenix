@@ -343,12 +343,12 @@ pub fn run(self: *Self) !void {
                     continue;
                 }
             }
+        }
 
-            if (!self.display.is_running()) {
-                std.log.info("Server: display closed, shutting down the server...", .{});
-                self.running = false;
-                break;
-            }
+        if (!self.display.is_running()) {
+            std.log.info("Server: display closed, shutting down the server...", .{});
+            self.running = false;
+            break;
         }
     }
 }
