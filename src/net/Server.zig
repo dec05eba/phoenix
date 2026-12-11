@@ -27,6 +27,7 @@ io: std.Io,
 root_client: *phx.Client,
 root_window: *phx.Window,
 listen_socket: std.posix.socket_t,
+private_listener: bool,
 epoll_fd: std.posix.fd_t,
 epoll_events: [32]std.os.linux.epoll_event = undefined,
 signal_fd: std.posix.fd_t,
@@ -76,14 +77,16 @@ pub const XFixesSelectionSubscription = struct {
 };
 
 /// The server will catch sigint and close down (if |run| has been executed)
-pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
+pub fn create(allocator: std.mem.Allocator, io: std.Io, private_listener: bool) !*Self {
     var self = try allocator.create(Self);
     errdefer allocator.destroy(self);
 
     const started_time_seconds = phx.time.clock_get_monotonic_seconds();
 
-    phx.os.unlink(unix_domain_socket_path) catch {}; // TODO: Dont just remove the file? what if it's used by something else. I guess they will have a reference to it so it wont get deleted?
-    const listen_socket = try phx.os.listen_unix_socket(unix_domain_socket_path);
+    // The Compiz supervisor passes a pre-bound nonblocking socket as stdin.
+    // Never unlink another server's socket to acquire a display number.
+    const listen_socket = if (private_listener) @as(std.posix.socket_t, 0) else try phx.os.listen_unix_socket(unix_domain_socket_path);
+    errdefer if (!private_listener) phx.os.unlink(unix_domain_socket_path) catch {};
     var listen_socket_owned = true;
     errdefer if (listen_socket_owned) phx.os.close(listen_socket);
 
@@ -138,6 +141,7 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
         .root_client = undefined,
         .root_window = undefined,
         .listen_socket = listen_socket,
+        .private_listener = private_listener,
         .epoll_fd = epoll_fd,
         .signal_fd = signal_fd,
         .event_fd = event_fd,
@@ -190,7 +194,7 @@ pub fn destroy(self: *Self) void {
     phx.os.close(self.epoll_fd);
     phx.os.close(self.signal_fd);
     phx.os.close(self.event_fd);
-    phx.os.unlink(unix_domain_socket_path) catch {};
+    if (!self.private_listener) phx.os.unlink(unix_domain_socket_path) catch {};
     self.allocator.destroy(self);
 }
 
@@ -205,6 +209,7 @@ fn epoll_add_input(epoll_fd: std.posix.fd_t, fd: std.posix.fd_t) !void {
 fn create_sigint_signal_fd() !std.posix.fd_t {
     var signal_mask = std.mem.zeroes(std.os.linux.sigset_t);
     std.os.linux.sigaddset(&signal_mask, std.posix.SIG.INT);
+    std.os.linux.sigaddset(&signal_mask, std.posix.SIG.TERM);
     _ = std.os.linux.sigprocmask(std.posix.SIG.BLOCK, &signal_mask, null);
 
     const signal_fd = std.os.linux.signalfd(-1, &signal_mask, 0);
@@ -274,7 +279,7 @@ fn create_root_window(self: *Self) !*phx.Window {
 }
 
 pub fn run(self: *Self) !void {
-    std.log.defaultLog(.info, .default, "Phoenix is now running at {s}. You can connect to it by setting the DISPLAY environment variable to :4, for example \"DISPLAY=:4 glxgears\"", .{unix_domain_socket_path});
+    if (!self.private_listener) std.log.defaultLog(.info, .default, "Phoenix is now running at {s}. You can connect to it by setting the DISPLAY environment variable to :4, for example \"DISPLAY=:4 glxgears\"", .{unix_domain_socket_path});
 
     self.running = true;
 
@@ -296,7 +301,7 @@ pub fn run(self: *Self) !void {
                 }
             } else if (epoll_event.data.fd == self.signal_fd) {
                 if (epoll_event.events & std.os.linux.EPOLL.IN != 0) {
-                    std.log.info("Received SIGINT signal, stopping " ++ vendor, .{});
+                    std.log.info("Received shutdown signal, stopping " ++ vendor, .{});
                     self.running = false;
                 }
             } else if (epoll_event.data.fd == self.listen_socket) {
@@ -343,12 +348,12 @@ pub fn run(self: *Self) !void {
                     continue;
                 }
             }
-        }
 
-        if (!self.display.is_running()) {
-            std.log.info("Server: display closed, shutting down the server...", .{});
-            self.running = false;
-            break;
+            if (!self.display.is_running()) {
+                std.log.info("Server: display closed, shutting down the server...", .{});
+                self.running = false;
+                break;
+            }
         }
     }
 }

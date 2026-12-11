@@ -24,7 +24,8 @@ fn query_version(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.QueryVersion, request_context.allocator);
     defer req.deinit();
 
-    const server_version = phx.Version{ .major = 1, .minor = 2 };
+    // Version 1.2 would make clients request the unimplemented CreateSegment and AttachFd.
+    const server_version = phx.Version{ .major = 1, .minor = 1 };
     request_context.client.extension_versions.mit_shm = server_version;
 
     var rep = Reply.QueryVersion{
@@ -158,8 +159,8 @@ fn put_image(request_context: *phx.RequestContext) !void {
         .z_pixmap => {
             if (req.request.depth != drawable.get_depth())
                 return request_context.client.write_error(request_context, .match, 0);
-            shm_copy_width_bytes = req.request.total_width;
-            shm_copy_width_bytes *= @max(1, req.request.depth / 8);
+            const bpp = depth_to_bpp(req.request.depth) orelse return request_context.client.write_error(request_context, .match, 0);
+            shm_copy_width_bytes = ((@as(usize, req.request.total_width) * bpp + 31) / 32) * 4;
         },
     }
 

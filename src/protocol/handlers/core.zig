@@ -63,10 +63,12 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .poly_fill_rectangle => poly_fill_rectangle(request_context),
         .put_image => put_image(request_context),
         .create_colormap => create_colormap(request_context),
+        .lookup_color => lookup_color(request_context),
         .alloc_color => alloc_color(request_context),
         .create_cursor => create_cursor(request_context),
         .create_glyph_cursor => create_glyph_cursor(request_context),
         .free_cursor => free_cursor(request_context),
+        .query_best_size => query_best_size(request_context),
         .query_extension => query_extension(request_context),
         .list_extensions => list_extensions(request_context),
         .get_keyboard_mapping => get_keyboard_mapping(request_context),
@@ -598,7 +600,7 @@ fn configure_window(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.ConfigureWindow, request_context.allocator);
     defer req.deinit();
 
-    std.log.err("TODO: Implement ConfigureWindow properly", .{});
+    // TODO: Support sibling and stack-mode changes.
 
     var window = request_context.server.get_window(req.request.window) orelse {
         std.log.err("Received invalid window {d} in ConfigureWindow request", .{req.request.window});
@@ -1595,6 +1597,26 @@ fn create_glyph_cursor(request_context: *phx.RequestContext) !void {
     try request_context.client.add_cursor(cursor);
 }
 
+fn lookup_color(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.LookupColor, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    _ = ctx.server.get_colormap(r.cmap) orelse return ctx.client.write_error(ctx, .colormap, @backingInt(r.cmap));
+    const colors = [_]struct { []const u8, [3]u16 }{
+        .{ "black", .{ 0, 0, 0 } },        .{ "white", .{ 65535, 65535, 65535 } },
+        .{ "red", .{ 65535, 0, 0 } },      .{ "green", .{ 0, 65535, 0 } },
+        .{ "blue", .{ 0, 0, 65535 } },     .{ "yellow", .{ 65535, 65535, 0 } },
+        .{ "cyan", .{ 0, 65535, 65535 } }, .{ "magenta", .{ 65535, 0, 65535 } },
+    };
+    for (colors) |entry| {
+        if (std.ascii.eqlIgnoreCase(r.name.items, entry[0])) {
+            var rep = Reply.LookupColor{ .sequence_number = ctx.sequence_number, .exact = entry[1], .screen = entry[1] };
+            return ctx.client.write_reply(&rep);
+        }
+    }
+    return ctx.client.write_error(ctx, .name, 0);
+}
+
 fn alloc_color(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.AllocColor, request_context.allocator);
     defer req.deinit();
@@ -2011,6 +2033,27 @@ fn create_colormap(request_context: *phx.RequestContext) !void {
     try request_context.client.add_colormap(colormap);
 }
 
+fn query_best_size(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.QueryBestSize, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.class > 2) return ctx.client.write_error(ctx, .value, r.class);
+    _ = ctx.server.get_drawable(r.drawable) orelse
+        return ctx.client.write_error(ctx, .drawable, @backingInt(r.drawable));
+    const screen = ctx.server.root_window.attributes.geometry;
+    var rep = Reply.QueryBestSize{
+        .sequence_number = ctx.sequence_number,
+        .width = if (r.class == 0) @intCast(@min(r.width, screen.width)) else r.width,
+        .height = if (r.class == 0) @intCast(@min(r.height, screen.height)) else r.height,
+    };
+    try ctx.client.write_reply(&rep);
+}
+
+fn available_extensions(ctx: *phx.RequestContext) []const Extension {
+    // DRI3 is the first entry and requires a DRM device.
+    return if (ctx.server.display.get_drm_card_fd() < 0) supported_extensions[1..] else &supported_extensions;
+}
+
 fn query_extension(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.QueryExtension, request_context.allocator);
     defer req.deinit();
@@ -2023,7 +2066,7 @@ fn query_extension(request_context: *phx.RequestContext) !void {
         .first_error = 0,
     };
 
-    for (&supported_extensions) |*extension| {
+    for (available_extensions(request_context)) |*extension| {
         if (std.mem.eql(u8, req.request.name.items, extension.name)) {
             rep.present = true;
             rep.major_opcode = extension.major_opcode;
@@ -2034,7 +2077,7 @@ fn query_extension(request_context: *phx.RequestContext) !void {
     }
 
     if (!rep.present)
-        std.log.err("QueryExtension: unsupported extension: {s}", .{req.request.name.items});
+        std.log.debug("QueryExtension: unsupported extension: {s}", .{req.request.name.items});
 
     try request_context.client.write_reply(&rep);
 }
@@ -2044,7 +2087,8 @@ fn list_extensions(request_context: *phx.RequestContext) !void {
     defer req.deinit();
 
     var extension_names: [supported_extensions.len]String8WithLength = undefined;
-    for (&supported_extensions, 0..) |*extension, i| {
+    const available = available_extensions(request_context);
+    for (available, 0..) |*extension, i| {
         extension_names[i] = .{
             .data = .{ .items = @constCast(extension.name) },
         };
@@ -2052,7 +2096,7 @@ fn list_extensions(request_context: *phx.RequestContext) !void {
 
     var rep = Reply.ListExtensions{
         .sequence_number = request_context.sequence_number,
-        .extension_names = .{ .items = &extension_names },
+        .extension_names = .{ .items = extension_names[0..available.len] },
     };
     try request_context.client.write_reply(&rep);
 }
@@ -2670,6 +2714,15 @@ pub const Request = struct {
         }
     };
 
+    pub const QueryBestSize = struct {
+        opcode: phx.opcode.Major = .query_best_size,
+        class: u8,
+        length: u16,
+        drawable: x11.DrawableId,
+        width: u16,
+        height: u16,
+    };
+
     pub const GetGeometry = struct {
         opcode: phx.opcode.Major = .get_geometry,
         pad1: x11.Card8,
@@ -3134,6 +3187,17 @@ pub const Request = struct {
         visual_id: x11.VisualId,
     };
 
+    pub const LookupColor = struct {
+        opcode: phx.opcode.Major = .lookup_color,
+        pad1: x11.Card8,
+        length: x11.Card16,
+        cmap: x11.ColormapId,
+        length_of_name: x11.Card16,
+        pad2: x11.Card16,
+        name: x11.ListOf(x11.Card8, .{ .length_field = "length_of_name" }),
+        pad3: x11.AlignmentPadding = .{},
+    };
+
     pub const QueryExtension = struct {
         opcode: phx.opcode.Major = .query_extension,
         pad1: x11.Card8,
@@ -3187,6 +3251,16 @@ pub const Reply = struct {
         your_event_mask: EventMask,
         do_not_propagate_mask: DeviceEventMask,
         pad1: x11.Card16 = 0,
+    };
+
+    pub const QueryBestSize = struct {
+        reply_type: phx.reply.ReplyType = .reply,
+        pad1: u8 = 0,
+        sequence_number: u16,
+        length: u32 = 0,
+        width: u16,
+        height: u16,
+        pad2: [20]u8 = @splat(0),
     };
 
     pub const GetGeometry = struct {
@@ -3366,6 +3440,16 @@ pub const Reply = struct {
         pad2: [22]x11.Card8 = @splat(0),
         names: x11.ListOf(String8WithLength, .{ .length_field = "num_strs" }),
         pad3: x11.AlignmentPadding = .{},
+    };
+
+    pub const LookupColor = struct {
+        reply_type: phx.reply.ReplyType = .reply,
+        pad1: u8 = 0,
+        sequence_number: u16,
+        length: u32 = 0,
+        exact: [3]u16,
+        screen: [3]u16,
+        pad2: [12]u8 = @splat(0),
     };
 
     pub const QueryExtension = struct {

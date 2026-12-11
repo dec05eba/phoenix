@@ -47,6 +47,7 @@ egl_display: c.EGLDisplay,
 egl_surface: c.EGLSurface,
 egl_context: c.EGLContext,
 dri_card_fd: std.posix.fd_t,
+software_output: ?SoftwareOutput = null,
 
 server: *phx.Server,
 allocator: std.mem.Allocator,
@@ -100,6 +101,41 @@ const GlyphSetAtlasMap = std.HashMapUnmanaged(*phx.GlyphSet, GlyphAtlasGpu, stru
         return a == b;
     }
 }, std.hash_map.default_max_load_percentage);
+
+const SoftwareOutput = struct {
+    connection: *c.xcb_connection_t,
+    window: c.xcb_window_t,
+    gc: c.xcb_gcontext_t,
+    depth: u8,
+    pixels: std.ArrayList(u8) = .empty,
+
+    // The host X server can live in a different IPC namespace. In that case
+    // Mesa's software swap tries to attach inaccessible SysV SHM segments.
+    fn present(out: *SoftwareOutput, allocator: std.mem.Allocator, width: u32, height: u32) void {
+        if (width == 0 or height == 0 or width > 32767 or height > 32767) return;
+        const stride = width * 4;
+        const limit = @as(u32, @min(65535, c.xcb_get_maximum_request_length(out.connection))) * 4 -| 24;
+        const rows = @min(height, limit / stride);
+        if (rows == 0) return;
+        out.pixels.resize(allocator, stride * (height + 1)) catch return;
+        const pixels = out.pixels.items;
+        c.glReadPixels(0, 0, @intCast(width), @intCast(height), c.GL_BGRA, c.GL_UNSIGNED_BYTE, pixels.ptr);
+        const temp = pixels[stride * height ..];
+        for (0..height / 2) |y| {
+            const top = pixels[y * stride ..][0..stride];
+            const bottom = pixels[(height - 1 - y) * stride ..][0..stride];
+            @memcpy(temp, top);
+            @memcpy(top, bottom);
+            @memcpy(bottom, temp);
+        }
+        var y: u32 = 0;
+        while (y < height) : (y += rows) {
+            const n = @min(rows, height - y);
+            _ = c.xcb_put_image(out.connection, c.XCB_IMAGE_FORMAT_Z_PIXMAP, out.window, out.gc, @intCast(width), @intCast(n), 0, @intCast(y), 0, out.depth, n * stride, pixels.ptr + y * stride);
+        }
+        _ = c.xcb_flush(out.connection);
+    }
+};
 
 const MaskProgram = struct {
     program: c.GLuint = 0,
@@ -277,10 +313,9 @@ pub fn init(
     var device: c.EGLAttrib = undefined;
     if (eglQueryDisplayAttribEXT(egl_display, c.EGL_DEVICE_EXT, &device) == c.EGL_TRUE and device > 0) {
         const dev: usize = @intCast(device);
-        const dri_card_path = eglQueryDeviceStringEXT(@ptrFromInt(dev), c.EGL_DRM_DEVICE_FILE_EXT) orelse return error.FailedToGetDevicePath;
-        dri_card_fd = try phx.os.open(dri_card_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    } else {
-        return error.FailedToGetDevicePath;
+        // Software EGL devices have no DRM node. They can still display SHM clients.
+        if (eglQueryDeviceStringEXT(@ptrFromInt(dev), c.EGL_DRM_DEVICE_FILE_EXT)) |path|
+            dri_card_fd = try phx.os.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
     }
 
     // Stop nvidia driver from buffering frames
@@ -327,11 +362,19 @@ pub fn init(
     if (c.eglMakeCurrent(egl_display, null, null, null) == c.EGL_FALSE)
         return error.FailedToMakeEglContextCurrent;
 
+    var output: ?SoftwareOutput = null;
+    if (dri_card_fd == null and platform == c.EGL_PLATFORM_XCB_EXT) {
+        const conn: *c.xcb_connection_t = @ptrCast(connection.?);
+        const gc = c.xcb_generate_id(conn);
+        _ = c.xcb_create_gc(conn, gc, @intCast(window_id), 0, null);
+        output = .{ .connection = conn, .window = @intCast(window_id), .gc = gc, .depth = c.xcb_setup_roots_iterator(c.xcb_get_setup(conn)).data.*.root_depth };
+    }
     return .{
+        .software_output = output,
         .egl_display = egl_display,
         .egl_surface = egl_surface,
         .egl_context = egl_context,
-        .dri_card_fd = dri_card_fd.?,
+        .dri_card_fd = dri_card_fd orelse -1,
 
         .server = server,
         .allocator = allocator,
@@ -391,9 +434,13 @@ pub fn deinit(self: *Self) void {
     for (self.shm_pixmaps.items) |pixmap| pixmap.unref();
     self.shm_pixmaps.deinit(self.allocator);
 
-    if (self.dri_card_fd > 0) {
+    if (self.software_output) |*output| {
+        output.pixels.deinit(self.allocator);
+        _ = c.xcb_free_gc(output.connection, output.gc);
+    }
+    if (self.dri_card_fd >= 0) {
         phx.os.close(self.dri_card_fd);
-        self.dri_card_fd = 0;
+        self.dri_card_fd = -1;
     }
 
     _ = c.eglMakeCurrent(self.egl_display, null, null, null);
@@ -628,7 +675,7 @@ fn perform_put_image(self: *Self, op: *phx.Graphics.PutImageOperation) void {
     if (op.src_x == 0 and op.src_y == 0 and op.src_width == op.total_width and op.src_height == op.total_height) {
         c.glTexSubImage2D(c.GL_TEXTURE_2D, 0, op.dst_x, op.dst_y, op.total_width, op.total_height, texture_format, c.GL_UNSIGNED_BYTE, data_ptr);
     } else {
-        const depth_bytes_per_pixel: usize = @max(1, op.depth / 8);
+        const depth_bytes_per_pixel: usize = if (op.depth == 24) 4 else @max(1, op.depth / 8);
         for (0..op.src_height) |i| {
             var addr_num = @intFromPtr(data_ptr);
             addr_num += @as(usize, op.src_x) * depth_bytes_per_pixel;
@@ -1288,8 +1335,7 @@ fn depth_to_texture_format(depth: u8) c_uint {
         // pixel before upload (see perform_put_image), so the GL upload format is GL_RED.
         1, 8 => c.GL_RED,
         16 => c.GL_RG,
-        24 => c.GL_BGR,
-        32 => c.GL_BGRA,
+        24, 32 => c.GL_BGRA,
         else => {
             std.log.err("depth_to_texture_format: unsupported depth: {d}", .{depth});
             unreachable;
@@ -1406,7 +1452,11 @@ pub fn render(self: *Self) void {
         }
         self.mutex.unlock(self.io);
 
-        _ = c.eglSwapBuffers(self.egl_display, self.egl_surface);
+        if (self.software_output) |*output| {
+            output.present(self.allocator, self.width, self.height);
+        } else {
+            _ = c.eglSwapBuffers(self.egl_display, self.egl_surface);
+        }
     }
 
     self.server.append_message(&.{

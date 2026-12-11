@@ -446,7 +446,7 @@ pub fn x11_keycode_to_keysym(_: *const Self, keycode: x11.KeyCode) phx.KeySym {
         .ejectcd => phx.KeySyms.XKB_KEY_XF86Eject,
         .ejectclosecd => phx.KeySyms.XKB_KEY_XF86Eject,
         .nextsong => phx.KeySyms.XKB_KEY_XF86AudioNext,
-        .playpause => phx.KeySyms.XKB_KEY_XF86MediaPlayPause,
+        .playpause => 0x100810a4,
         .previoussong => phx.KeySyms.XKB_KEY_XF86AudioPrev,
         .stopcd => phx.KeySyms.XKB_KEY_XF86Stop,
         .record => phx.KeySyms.XKB_KEY_XF86AudioRecord,
@@ -456,7 +456,7 @@ pub fn x11_keycode_to_keysym(_: *const Self, keycode: x11.KeyCode) phx.KeySym {
         .config => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .homepage => phx.KeySyms.XKB_KEY_XF86HomePage,
         .refresh => phx.KeySyms.XKB_KEY_XF86Refresh,
-        .exit => phx.KeySyms.XKB_KEY_XF86Exit,
+        .exit => 0x100810ae,
         .move => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .edit => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .scrollup => phx.KeySyms.XKB_KEY_XF86ScrollUp,
@@ -486,7 +486,7 @@ pub fn x11_keycode_to_keysym(_: *const Self, keycode: x11.KeyCode) phx.KeySym {
         .close => phx.KeySyms.XKB_KEY_XF86Close,
         .play => phx.KeySyms.XKB_KEY_XF86AudioPlay,
         .fastforward => phx.KeySyms.XKB_KEY_XF86AudioForward,
-        .bassboost => phx.KeySyms.XKB_KEY_XF86AudioBassBoost,
+        .bassboost => 0x100810d1,
         .print => phx.KeySyms.XKB_KEY_Print,
         .hp => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .camera => phx.KeySyms.XKB_KEY_XF86WebCam,
@@ -497,7 +497,7 @@ pub fn x11_keycode_to_keysym(_: *const Self, keycode: x11.KeyCode) phx.KeySym {
         .search => phx.KeySyms.XKB_KEY_XF86Search,
         .connect => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .finance => phx.KeySyms.XKB_KEY_XF86Finance,
-        .sport => phx.KeySyms.XKB_KEY_XF86Sport,
+        .sport => 0x100810dc,
         .shop => phx.KeySyms.XKB_KEY_XF86Shop,
         .alterase => phx.KeySyms.XKB_KEY_NoSymbol, // TODO: X11 doesn't support this key
         .cancel => phx.KeySyms.XKB_KEY_Cancel,
@@ -521,7 +521,7 @@ pub fn x11_keycode_to_keysym(_: *const Self, keycode: x11.KeyCode) phx.KeySym {
         .video_next => phx.KeySyms.XKB_KEY_XF86Next_VMode,
         .video_prev => phx.KeySyms.XKB_KEY_XF86Prev_VMode,
         .brightness_cycle => phx.KeySyms.XKB_KEY_XF86MonBrightnessCycle,
-        .brightness_auto => phx.KeySyms.XKB_KEY_XF86MonBrightnessAuto,
+        .brightness_auto => 0x100810f4,
         .display_off => phx.KeySyms.XKB_KEY_XF86DisplayOff,
         .wwan => phx.KeySyms.XKB_KEY_XF86WWAN,
         .rfkill => phx.KeySyms.XKB_KEY_XF86RFKill,
