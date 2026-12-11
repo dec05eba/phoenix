@@ -78,6 +78,7 @@ fn open(request_context: *phx.RequestContext) !void {
     // and provider.
 
     const card_fd = request_context.server.display.get_drm_card_fd();
+    if (card_fd < 0) return request_context.client.write_error(request_context, .access, 0);
 
     const render_path = c.drmGetRenderDeviceNameFromFd(card_fd) orelse return error.FailedToGetCardRenderPath;
     defer std.c.free(render_path);
