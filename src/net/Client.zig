@@ -5,6 +5,7 @@ const phx = @import("../phoenix.zig");
 const x11 = phx.x11;
 
 const Self = @This();
+const SaveSetEntry = struct { id: x11.WindowId, generation: u64 };
 
 allocator: std.mem.Allocator,
 socket: std.posix.socket_t,
@@ -15,6 +16,7 @@ write_buffer: WriteDataBuffer,
 
 read_buffer_fds: RequestFdsBuffer,
 write_buffer_fds: ReplyFdsBuffer,
+write_stream_offset: u64 = 0,
 
 resource_id_base: u32,
 sequence_number: u16,
@@ -23,6 +25,7 @@ resources: phx.ResourceHashMap,
 client_connected_timestamp_sec: f64,
 
 listening_to_windows: std.ArrayListUnmanaged(*phx.Window) = .empty,
+save_set: std.ArrayListUnmanaged(SaveSetEntry) = .empty,
 
 server: *phx.Server,
 
@@ -45,6 +48,7 @@ xkb_initialized: bool = false,
 
 last_error_value: u32 = 0,
 poll_flags: u32,
+input_deferred: bool = false,
 
 pub fn init(
     socket: std.posix.socket_t,
@@ -77,14 +81,27 @@ pub fn init(
 }
 
 pub fn deinit(self: *Self) void {
+    self.server.remove_pointer_client(self);
+    phx.Composite.remove_client(self.server, self);
     for (self.listening_to_windows.items) |window| {
         window.remove_all_event_listeners_for_client(self);
     }
     self.listening_to_windows.deinit(self.allocator);
 
-    var resources_it = self.resources.iterator();
-    while (resources_it.next()) |res| {
-        res.value_ptr.deinit();
+    self.listening_to_windows = .empty;
+    self.server.xfixes_remove_subscriptions_for_client(self);
+    self.server.selection_owner_manager.clear_selections_by_client(self.server, self);
+
+    if (!self.server.shutting_down.load(.acquire)) self.restore_save_set();
+    self.save_set.deinit(self.allocator);
+
+    // Window destruction also removes descendants from this and other maps.
+    // Never keep a hash-map iterator or value pointer across that operation.
+    while (self.resources.count() != 0) {
+        var it = self.resources.iterator();
+        const entry = it.next().?;
+        var removed = self.resources.fetchRemove(entry.key_ptr.*).?;
+        removed.value.deinit();
     }
     self.resources.deinit();
 
@@ -108,12 +125,56 @@ pub fn deinit(self: *Self) void {
 
     self.read_buffer_fds.deinit(self.allocator);
     self.write_buffer_fds.deinit(self.allocator);
-
-    self.server.xfixes_remove_subscriptions_for_client(self);
-    self.server.selection_owner_manager.clear_selections_by_client(self.server, self);
 }
 
-// Unused right now, but this will be used similarly to how xace works
+pub fn change_save_set(self: *Self, window: *phx.Window, insert: bool) !void {
+    for (self.save_set.items, 0..) |entry, i| {
+        if (entry.id != window.id) continue;
+        if (insert) {
+            self.save_set.items[i].generation = window.generation;
+        } else {
+            _ = self.save_set.swapRemove(i);
+        }
+        return;
+    }
+    if (insert) try self.save_set.append(self.allocator, .{ .id = window.id, .generation = window.generation });
+}
+
+fn restore_save_set(self: *Self) void {
+    for (self.save_set.items) |entry| {
+        const window = self.server.get_window(entry.id) orelse continue;
+        if (window.generation != entry.generation) continue;
+        const old_parent = window.parent orelse continue;
+        var safe_parent = old_parent;
+        // Escape the highest ancestor owned by the departing client, not
+        // just the immediate frame (a foreign intermediate may also die).
+        var ancestor: ?*phx.Window = old_parent;
+        while (ancestor) |a| : (ancestor = a.parent) {
+            if (self.is_owner_of_resource(a.id.to_id())) {
+                if (a.parent) |p| safe_parent = p;
+            }
+        }
+        if (safe_parent != old_parent) {
+            // Preserve the outer position relative to the new parent's origin,
+            // including the border of each intervening ancestor.
+            var x: i64 = window.attributes.geometry.x;
+            var y: i64 = window.attributes.geometry.y;
+            var current = old_parent;
+            while (current != safe_parent) {
+                x += @as(i64, current.attributes.geometry.x) + current.attributes.border_width;
+                y += @as(i64, current.attributes.geometry.y) + current.attributes.border_width;
+                current = current.parent.?;
+            }
+            window.reparent(safe_parent, @intCast(std.math.clamp(x, std.math.minInt(i16), std.math.maxInt(i16))), @intCast(std.math.clamp(y, std.math.minInt(i16), std.math.maxInt(i16)))) catch |err| {
+                std.log.err("Save-set reparent failed: {s}", .{@errorName(err)});
+                continue;
+            };
+        }
+        window.map(null) catch |err| std.log.err("Save-set map failed: {s}", .{@errorName(err)});
+    }
+}
+
+// Resource ownership is determined by the client's allocated XID base.
 pub fn is_owner_of_resource(self: *Self, resource_id: x11.ResourceId) bool {
     return (resource_id.to_int() & phx.ResourceIdBaseManager.resource_id_base_mask) == self.resource_id_base;
 }
@@ -153,27 +214,35 @@ pub fn read_client_data_to_buffer(self: *Self) !void {
 pub fn flush_write_buffer(self: *Self) !void {
     var reply_fds_buf: [phx.netutils.max_fds]phx.message.ReplyFd = undefined;
     var fd_buf: [phx.netutils.max_fds]std.posix.fd_t = undefined;
-
-    var write_buffer_num_bytes_read: usize = 0;
-    defer _ = self.write_buffer.discard(write_buffer_num_bytes_read);
-
-    for (self.write_buffer.get_slices()) |write_buffer| {
-        const reply_fds = self.write_buffer_fds.read_to_slice(&reply_fds_buf);
-        for (reply_fds, 0..) |reply_fd, i| {
-            fd_buf[i] = reply_fd.fd;
+    while (self.write_buffer.size > 0) {
+        const bytes = self.write_buffer.get_slices()[0];
+        const pending = self.write_buffer_fds.read_to_slice(&reply_fds_buf);
+        var count: usize = 0;
+        var limit = bytes.len;
+        if (pending.len > 0) {
+            std.debug.assert(pending[0].stream_offset >= self.write_stream_offset);
+            const distance = pending[0].stream_offset - self.write_stream_offset;
+            if (distance > 0) {
+                limit = @intCast(@min(distance, bytes.len));
+            } else {
+                for (pending) |entry| {
+                    if (entry.stream_offset != self.write_stream_offset) break;
+                    fd_buf[count] = entry.fd;
+                    count += 1;
+                }
+                // Attach descriptors to exactly the first byte of this reply.
+                limit = 1;
+            }
         }
-        const fds = fd_buf[0..reply_fds.len];
-
-        const bytes_written = phx.netutils.sendmsg(self.socket, write_buffer, fds) catch |err| switch (err) {
+        const written = phx.netutils.sendmsg(self.socket, bytes[0..limit], fd_buf[0..count]) catch |err| switch (err) {
             error.WouldBlock => return,
             else => return err,
         };
-        write_buffer_num_bytes_read += bytes_written;
-
-        for (reply_fds) |reply_fd| {
-            reply_fd.deinit();
-        }
-        _ = self.write_buffer_fds.discard(reply_fds.len);
+        if (written == 0) return;
+        self.write_stream_offset += written;
+        _ = self.write_buffer.discard(written);
+        for (pending[0..count]) |entry| entry.deinit();
+        _ = self.write_buffer_fds.discard(count);
     }
 }
 
@@ -252,15 +321,21 @@ pub fn write_reply_with_fds(self: *Self, reply_data: anytype, fds: []const phx.m
         @compileError("Expected reply data to be a pointer");
 
     const num_bytes_written_before = self.write_buffer.size;
+    errdefer _ = self.write_buffer.discard_write_end(self.write_buffer.size - num_bytes_written_before);
     var writer = self.write_buffer.writer(self.allocator);
     try phx.reply.write_reply(@TypeOf(reply_data.*), reply_data, &writer.interface);
 
     // The X11 protocol says that replies have to be at least 32-bytes
     const num_bytes_written_message = self.write_buffer.size - num_bytes_written_before;
     std.debug.assert(num_bytes_written_message >= 32);
-    errdefer _ = self.write_buffer.discard_write_end(num_bytes_written_message);
 
-    try self.write_buffer_fds.append_slice(self.allocator, fds);
+    if (fds.len > phx.netutils.max_fds) return error.TooManyReplyFds;
+    var positioned: [phx.netutils.max_fds]phx.message.ReplyFd = undefined;
+    for (fds, 0..) |entry, i| {
+        positioned[i] = entry;
+        positioned[i].stream_offset = self.write_stream_offset + num_bytes_written_before;
+    }
+    try self.write_buffer_fds.append_slice(self.allocator, positioned[0..fds.len]);
     self.flush_write_buffer_ignore_error();
 }
 
@@ -294,6 +369,15 @@ pub fn write_event_extension(self: *Self, ev: anytype) !void {
     ev.sequence_number = self.sequence_number;
     //std.log.debug("Replying with event: {f}", .{x11.stringify_fmt(ev)});
     try self.write_reply(ev);
+    self.flush_write_buffer_ignore_error();
+}
+
+// Only used with checked XCB replies from the same-endian host connection.
+pub fn write_raw_reply_bytes(self: *Self, bytes: []u8, sequence: u16) !void {
+    std.debug.assert(bytes.len >= 32 and bytes[0] == 1);
+    std.debug.assert(bytes.len == 32 + @as(usize, std.mem.readInt(u32, bytes[4..8], x11.native_endian)) * 4);
+    std.mem.writeInt(u16, bytes[2..4], sequence, x11.native_endian);
+    try self.write_buffer.append_slice(self.allocator, bytes);
     self.flush_write_buffer_ignore_error();
 }
 
@@ -342,6 +426,14 @@ fn add_resource(self: *Self, resource_id: x11.ResourceId, resource: phx.Resource
     result.value_ptr.* = resource;
 }
 
+pub fn add_damage(self: *Self, damage: *phx.Damage.Damage) !void {
+    return self.add_resource(@fromBackingInt(@backingInt(damage.id)), .{ .damage = damage });
+}
+
+pub fn add_region(self: *Self, region: phx.Xfixes.Region) !void {
+    return self.add_resource(region.id.to_id(), .{ .region = region });
+}
+
 pub fn add_window(self: *Self, window: *phx.Window) !void {
     return self.add_resource(window.id.to_id(), .{ .window = window });
 }
@@ -358,8 +450,16 @@ pub fn add_pixmap(self: *Self, pixmap: *phx.Pixmap) !void {
     return self.add_resource(pixmap.id.to_id(), .{ .pixmap = pixmap });
 }
 
-pub fn add_fence(self: *Self, fence: phx.Fence) !void {
+pub fn add_fence(self: *Self, fence: *phx.Fence) !void {
     return self.add_resource(fence.id.to_id(), .{ .fence = fence });
+}
+
+pub fn add_glx_window(self: *Self, id: phx.Glx.DrawableId, alias: phx.GlxDrawable.WindowAlias) !void {
+    return self.add_resource(id.to_id(), .{ .glx_window = alias });
+}
+
+pub fn add_glx_pixmap(self: *Self, id: phx.Glx.DrawableId, drawable: phx.GlxDrawable) !void {
+    return self.add_resource(id.to_id(), .{ .glx_pixmap = drawable });
 }
 
 pub fn add_glx_context(self: *Self, glx_context: phx.GlxContext) !void {

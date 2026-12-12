@@ -32,9 +32,14 @@ pub fn init(allocator: std.mem.Allocator) Self {
 }
 
 pub fn deinit(self: *Self) void {
-    for (self.clients) |client| {
-        if (client) |c| {
+    // The root client owns the root window and has index zero. Destroy it
+    // last so other clients' focus, parent and resource lookups remain valid.
+    var i = self.clients.len;
+    while (i != 0) {
+        i -= 1;
+        if (self.clients[i]) |c| {
             c.deinit();
+            self.clients[i] = null;
             self.allocator.destroy(c);
         }
     }

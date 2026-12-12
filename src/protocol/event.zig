@@ -16,6 +16,7 @@ pub const EventCode = enum(x11.Card8) {
     graphics_exposure = 13,
     no_exposure = 14,
     create_notify = 16,
+    destroy_notify = 17,
     unmap_notify = 18,
     map_notify = 19,
     map_request = 20,
@@ -54,6 +55,8 @@ pub const xfixes_selection_notify: x11.Card8 = xfixes_first_event + 0;
 pub const present_first_event: x11.Card8 = 80;
 pub const sync_first_event: x11.Card8 = 83;
 pub const glx_first_event: x11.Card8 = 90;
+pub const damage_first_event: x11.Card8 = 110;
+pub const shape_first_event: x11.Card8 = 111;
 pub const dri3_first_event: x11.Card8 = 100;
 
 pub const XFixesSelectionEventSubtype = enum(x11.Card8) {
@@ -383,6 +386,17 @@ pub const CreateNotifyEvent = extern struct {
     }
 };
 
+pub const DestroyNotifyEvent = extern struct {
+    code: EventCode = .destroy_notify,
+    pad1: x11.Card8 = 0,
+    sequence_number: x11.Card16 = 0,
+    event: x11.WindowId,
+    window: x11.WindowId,
+    pad2: [20]x11.Card8 = @splat(0),
+
+    comptime { std.debug.assert(@sizeOf(@This()) == 32); }
+};
+
 pub const MapNotifyEvent = extern struct {
     code: EventCode = .map_notify,
     pad1: x11.Card8 = 0,
@@ -613,6 +627,7 @@ pub const Event = extern union {
     graphics_exposure: GraphicsExposureEvent,
     no_exposure: NoExposureEvent,
     create_notify: CreateNotifyEvent,
+    destroy_notify: DestroyNotifyEvent,
     unmap_notify: UnmapNotifyEvent,
     map_notify: MapNotifyEvent,
     map_request: MapRequestEvent,

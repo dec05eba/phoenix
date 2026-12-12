@@ -18,13 +18,16 @@
 #include <wayland-client.h>
 #endif
 
-#ifdef PHX_BACKEND_DRM
 #include <xf86drm.h>
+#include <gbm.h>
+#ifdef PHX_BACKEND_DRM
 #include <xf86drmMode.h>
 #include <drm_mode.h>
 #include <drm_fourcc.h>
-#include <gbm.h>
 #endif
 
 #include <sys/shm.h>
 #include <sys/socket.h>
+
+#include <sys/stat.h>
+#include <fcntl.h>

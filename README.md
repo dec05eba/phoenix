@@ -80,6 +80,53 @@ This will not affect applications that users actually use, even if they use old 
 ### Strings
 Strings are in ISO Latin-1 encoding in the X11 protocol unless specified otherwise, however in Phoenix all strings are UTF-8 (unchecked) unless the protocol states that it's not an ISO Latin-1 string.
 
+## Nested Compiz session
+
+Run `./zig-out/bin/phoenix --compiz` from a graphical X11 or Xwayland session.
+Build with `zig build -Doptimize=safe -Dcompiz=true` to make this the default
+for `./zig-out/bin/phoenix`. Use `--native` for the original Phoenix server.
+Both modes need display `:4` free. Close the Phoenix window or press Ctrl+C
+in the launching terminal to end the session.
+
+In Compiz mode, Phoenix displays a full-size Xephyr window on a private socket.
+Xephyr serves `:4` and implements Composite, DAMAGE, SHAPE, XFIXES and GLX
+texture-from-pixmap for Compiz. These are Xephyr capabilities. Running
+`--native` exposes Phoenix's own protocol support instead. With CCSM installed, the session saves plugin choices under
+`~/.config/phoenix/compiz`. Open the settings window from a second terminal
+with `./zig-out/bin/phoenix --ccsm` and click a plugin checkbox to toggle it. When Emerald is present in the local runtime, the launcher starts it with its bundled theme and enables the Compiz decoration plugin.
+It starts with a blank desktop. Open clients from a second terminal:
+
+```sh
+DISPLAY=:4 xdpyinfo -queryExtensions
+DISPLAY=:4 xmessage -geometry 500x300 "Hold Alt and drag with the left mouse button"
+DISPLAY=:4 __GLX_VENDOR_LIBRARY_NAME=mesa glxgears
+```
+
+Alt + left drag moves a window with the wobbly effect. Alt + middle drag
+resizes it. A host window manager can intercept these shortcuts. Xephyr runs
+with host grabs disabled. Software rendering can be CPU intensive.
+
+The launcher needs Python 3, Xephyr and Compiz with the composite, opengl,
+move, resize, place and wobbly plugins. It prefers a local Ubuntu amd64
+runtime under `zig-out/lib/phoenix-compiz/usr`, then falls back to Compiz
+on PATH. To recreate the local runtime on Ubuntu 24.04 amd64 with the
+required shared libraries already present, run from the project directory:
+
+```sh
+(
+    set -e
+    dest="$PWD/zig-out/lib/phoenix-compiz"
+    tmp=$(mktemp -d)
+    cd "$tmp"
+    apt download compiz-core compiz-plugins-default compiz-plugins emerald libemeraldengine0t64 libdecoration0t64 compizconfig-settings-manager python3-compizconfig libcompizconfig0
+    for package in ./*.deb; do dpkg-deb -x "$package" "$dest"; done
+    sed -i 's@^DataDir = "/usr/share"@DataDir = os.getenv("PHOENIX_CCSM_SHARE", "/usr/share")@' "$dest/usr/lib/python3/dist-packages/ccm/Constants.py"
+)
+```
+
+This only extracts packages locally. No system install or window manager
+replacement is required.
+
 ## Installing
 Run:
 ```sh

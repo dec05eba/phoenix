@@ -2,6 +2,7 @@ const std = @import("std");
 const phx = @import("../../phoenix.zig");
 const graphics_utils = @import("utils.zig");
 const c = phx.c;
+const PresentClock = @import("../../misc/PresentClock.zig");
 
 const Self = @This();
 
@@ -40,6 +41,14 @@ const PFNEGLQUERYDEVICESTRINGEXTPROC = *const fn (c.EGLDeviceEXT, c.EGLint) call
 const PFNGLEGLIMAGETARGETTEXTURE2DOESPROC = *const fn (c.GLenum, c.GLeglImageOES) callconv(.c) void;
 const PFNEGLQUERYDMABUFMODIFIERSEXTPROC = *const fn (c.EGLDisplay, c.EGLint, c.EGLint, [*c]c.EGLuint64KHR, [*c]c.EGLBoolean, [*c]c.EGLint) callconv(.c) c.EGLBoolean;
 
+const ExportQuery = *const fn (c.EGLDisplay, c.EGLImage, *c_int, *c_int, *u64) callconv(.c) c.EGLBoolean;
+const ExportImage = *const fn (c.EGLDisplay, c.EGLImage, [*]c_int, [*]c.EGLint, [*]c.EGLint) callconv(.c) c.EGLBoolean;
+const ExportJob = struct {
+    pixmap: *phx.Pixmap,
+    event_fd: std.posix.fd_t,
+    result: ?phx.Graphics.DmabufExport = null,
+};
+
 extern "c" fn setenv(__name: [*c]const u8, __value: [*c]const u8, __replace: c_int) c_int;
 extern "c" fn unsetenv(__name: [*c]const u8) c_int;
 
@@ -47,6 +56,7 @@ egl_display: c.EGLDisplay,
 egl_surface: c.EGLSurface,
 egl_context: c.EGLContext,
 dri_card_fd: std.posix.fd_t,
+software_output: ?SoftwareOutput = null,
 
 server: *phx.Server,
 allocator: std.mem.Allocator,
@@ -78,11 +88,12 @@ glyph_set_atlases: GlyphSetAtlasMap = .empty,
 glEGLImageTargetTexture2DOES: PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,
 eglQueryDmaBufModifiersEXT: PFNEGLQUERYDMABUFMODIFIERSEXTPROC,
 
+export_job: ?*ExportJob = null,
+export_query: ?ExportQuery = null,
+export_image: ?ExportImage = null,
+
 dirty: std.atomic.Value(bool) = .init(true),
-// Monotonically increasing frame counter ("media stream count" in X Present
-// extension terms). Incremented once per actual render cycle, snapshotted at
-// PresentPixmap apply time so Present.CompleteNotify reports advancing msc
-// values - GTK's frame clock uses this for animation timing.
+// Virtual 60 Hz clock sampled at each render tick, even when idle.
 current_msc: u64 = 0,
 
 const GlyphAtlasGpu = struct {
@@ -100,6 +111,41 @@ const GlyphSetAtlasMap = std.HashMapUnmanaged(*phx.GlyphSet, GlyphAtlasGpu, stru
         return a == b;
     }
 }, std.hash_map.default_max_load_percentage);
+
+const SoftwareOutput = struct {
+    connection: *c.xcb_connection_t,
+    window: c.xcb_window_t,
+    gc: c.xcb_gcontext_t,
+    depth: u8,
+    pixels: std.ArrayList(u8) = .empty,
+
+    // The host X server can live in a different IPC namespace. In that case
+    // Mesa's software swap tries to attach inaccessible SysV SHM segments.
+    fn present(out: *SoftwareOutput, allocator: std.mem.Allocator, width: u32, height: u32) void {
+        if (width == 0 or height == 0 or width > 32767 or height > 32767) return;
+        const stride = width * 4;
+        const limit = @as(u32, @min(65535, c.xcb_get_maximum_request_length(out.connection))) * 4 -| 24;
+        const rows = @min(height, limit / stride);
+        if (rows == 0) return;
+        out.pixels.resize(allocator, stride * (height + 1)) catch return;
+        const pixels = out.pixels.items;
+        c.glReadPixels(0, 0, @intCast(width), @intCast(height), c.GL_BGRA, c.GL_UNSIGNED_BYTE, pixels.ptr);
+        const temp = pixels[stride * height ..];
+        for (0..height / 2) |y| {
+            const top = pixels[y * stride ..][0..stride];
+            const bottom = pixels[(height - 1 - y) * stride ..][0..stride];
+            @memcpy(temp, top);
+            @memcpy(top, bottom);
+            @memcpy(bottom, temp);
+        }
+        var y: u32 = 0;
+        while (y < height) : (y += rows) {
+            const n = @min(rows, height - y);
+            _ = c.xcb_put_image(out.connection, c.XCB_IMAGE_FORMAT_Z_PIXMAP, out.window, out.gc, @intCast(width), @intCast(n), 0, @intCast(y), 0, out.depth, n * stride, pixels.ptr + y * stride);
+        }
+        _ = c.xcb_flush(out.connection);
+    }
+};
 
 const MaskProgram = struct {
     program: c.GLuint = 0,
@@ -277,10 +323,13 @@ pub fn init(
     var device: c.EGLAttrib = undefined;
     if (eglQueryDisplayAttribEXT(egl_display, c.EGL_DEVICE_EXT, &device) == c.EGL_TRUE and device > 0) {
         const dev: usize = @intCast(device);
-        const dri_card_path = eglQueryDeviceStringEXT(@ptrFromInt(dev), c.EGL_DRM_DEVICE_FILE_EXT) orelse return error.FailedToGetDevicePath;
-        dri_card_fd = try phx.os.open(dri_card_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    } else {
-        return error.FailedToGetDevicePath;
+        // Prefer unprivileged render nodes; never require DRM master for a nested X11 backend.
+        if (eglQueryDeviceStringEXT(@ptrFromInt(dev), c.EGL_DRM_RENDER_NODE_FILE_EXT)) |path|
+            dri_card_fd = phx.os.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch null;
+        if (dri_card_fd == null) {
+            if (eglQueryDeviceStringEXT(@ptrFromInt(dev), c.EGL_DRM_DEVICE_FILE_EXT)) |path|
+                dri_card_fd = phx.os.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch null;
+        }
     }
 
     // Stop nvidia driver from buffering frames
@@ -327,11 +376,19 @@ pub fn init(
     if (c.eglMakeCurrent(egl_display, null, null, null) == c.EGL_FALSE)
         return error.FailedToMakeEglContextCurrent;
 
+    var output: ?SoftwareOutput = null;
+    if (dri_card_fd == null and platform == c.EGL_PLATFORM_XCB_EXT) {
+        const conn: *c.xcb_connection_t = @ptrCast(connection.?);
+        const gc = c.xcb_generate_id(conn);
+        _ = c.xcb_create_gc(conn, gc, @intCast(window_id), 0, null);
+        output = .{ .connection = conn, .window = @intCast(window_id), .gc = gc, .depth = c.xcb_setup_roots_iterator(c.xcb_get_setup(conn)).data.*.root_depth };
+    }
     return .{
+        .software_output = output,
         .egl_display = egl_display,
         .egl_surface = egl_surface,
         .egl_context = egl_context,
-        .dri_card_fd = dri_card_fd.?,
+        .dri_card_fd = dri_card_fd orelse -1,
 
         .server = server,
         .allocator = allocator,
@@ -391,15 +448,24 @@ pub fn deinit(self: *Self) void {
     for (self.shm_pixmaps.items) |pixmap| pixmap.unref();
     self.shm_pixmaps.deinit(self.allocator);
 
-    if (self.dri_card_fd > 0) {
+    if (self.software_output) |*output| {
+        output.pixels.deinit(self.allocator);
+        _ = c.xcb_free_gc(output.connection, output.gc);
+    }
+    if (self.dri_card_fd >= 0) {
         phx.os.close(self.dri_card_fd);
-        self.dri_card_fd = 0;
+        self.dri_card_fd = -1;
     }
 
     _ = c.eglMakeCurrent(self.egl_display, null, null, null);
     _ = c.eglDestroyContext(self.egl_display, self.egl_context);
     _ = c.eglDestroySurface(self.egl_display, self.egl_surface);
     _ = c.eglTerminate(self.egl_display);
+}
+
+fn delete_released_texture(backing: *phx.Graphics.WindowBacking) void {
+    const texture = backing.release();
+    if (texture != 0) c.glDeleteTextures(1, &texture);
 }
 
 fn destroy_window_recursive(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow) void {
@@ -409,11 +475,11 @@ fn destroy_window_recursive(self: *Self, graphics_window: *phx.Graphics.Graphics
         self.destroy_window_recursive(child_window);
     }
     graphics_window.children.deinit(self.allocator);
+    if (graphics_window.visual_shape) |rs| self.allocator.free(rs);
 
-    if (graphics_window.texture_id > 0) {
-        c.glDeleteTextures(1, &graphics_window.texture_id);
-        graphics_window.texture_id = 0;
-    }
+    if (graphics_window.named_backing) |backing| delete_released_texture(backing);
+    delete_released_texture(graphics_window.backing);
+    delete_released_texture(graphics_window.render_backing);
 
     if (graphics_window == self.root_window)
         self.root_window = null;
@@ -435,6 +501,8 @@ fn remove_operations_for_window(self: *Self, graphics_window: *phx.Graphics.Grap
         // (matches the existing finished/canceled pattern used to avoid deadlocks).
         // FillRectangles has no "canceled" message upstream so unref it inline instead.
         switch (op.*) {
+            .switch_window_backing => |po| delete_released_texture(po.backing),
+            .present_msc => {},
             .present_pixmap => |po| self.append_message(.{ .present_pixmap_canceled = .{ .operation = po } }),
             .put_image => |po| self.append_message(.{ .put_image_canceled = .{ .operation = po } }),
             .copy_area => |po| self.append_message(.{ .copy_area_canceled = .{ .operation = po } }),
@@ -457,12 +525,15 @@ pub fn get_dri_card_fd(self: *Self) std.posix.fd_t {
     return self.dri_card_fd;
 }
 
-fn clear_graphics_window(self: *Self, graphics_window: *const phx.Graphics.GraphicsWindow) void {
+fn clear_window_backing(self: *Self, backing: *const phx.Graphics.WindowBacking) void {
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.framebuffer);
-    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, graphics_window.texture_id, 0);
-    // TODO: Use graphics_window.background_color[3]? needs to check if the window is a 24-bit or 32-bit window
-    c.glClearColor(graphics_window.background_color[0], graphics_window.background_color[1], graphics_window.background_color[2], 1.0);
+    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, backing.texture_id, 0);
+    // TODO: Alpha handling for depth-32 windows.
+    const scissor_enabled = c.glIsEnabled(c.GL_SCISSOR_TEST);
+    c.glDisable(c.GL_SCISSOR_TEST);
+    c.glClearColor(backing.background_color[0], backing.background_color[1], backing.background_color[2], 1.0);
     c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT | c.GL_STENCIL_BUFFER_BIT);
+    if (scissor_enabled != 0) c.glEnable(c.GL_SCISSOR_TEST);
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
 }
 
@@ -484,28 +555,89 @@ fn destroy_pending_windows_recursive(self: *Self, graphics_window: *phx.Graphics
     }
 }
 
-fn create_graphics_windows_texture(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow) void {
-    if (graphics_window.texture_id == 0)
-        c.glGenTextures(1, &graphics_window.texture_id);
-    c.glBindTexture(c.GL_TEXTURE_2D, graphics_window.texture_id);
+const LinearTexture = struct { texture: u32, buffer: phx.Graphics.LinearBuffer };
+
+/// Legacy DRI3 BufferFromPixmap has no modifier field. Allocate linear storage
+/// before the first draw, not a detached copy at export time. Keep the fd until
+/// the final X/GL backing reference is released.
+fn create_linear_texture(self: *Self, width: u32, height: u32, format: u32) !LinearTexture {
+    if (self.dri_card_fd < 0) return error.NoDrmDevice;
+    const device = c.gbm_create_device(self.dri_card_fd) orelse return error.GbmDeviceFailed;
+    defer c.gbm_device_destroy(device);
+    const bo = c.gbm_bo_create(device, width, height, format, c.GBM_BO_USE_RENDERING | c.GBM_BO_USE_LINEAR) orelse return error.GbmAllocationFailed;
+    defer c.gbm_bo_destroy(bo);
+    if (c.gbm_bo_get_plane_count(bo) != 1 or c.gbm_bo_get_offset(bo, 0) != 0 or c.gbm_bo_get_modifier(bo) != 0)
+        return error.GbmNotLinear;
+    const fd = c.gbm_bo_get_fd(bo);
+    if (fd < 0) return error.GbmExportFailed;
+    errdefer phx.os.close(fd);
+    const stride = c.gbm_bo_get_stride(bo);
+    if (stride == 0) return error.GbmExportFailed;
+    const attrs = [_]c.EGLAttrib{
+        c.EGL_WIDTH, width, c.EGL_HEIGHT, height,
+        c.EGL_LINUX_DRM_FOURCC_EXT, format,
+        c.EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+        c.EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+        c.EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
+        c.EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+        c.EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+        c.EGL_NONE,
+    };
+    const image = c.eglCreateImage(self.egl_display, c.EGL_NO_CONTEXT, c.EGL_LINUX_DMA_BUF_EXT, null, &attrs) orelse {
+        std.log.err("linear DMA-BUF import failed: EGL error 0x{x}", .{c.eglGetError()});
+        return error.LinearImportFailed;
+    };
+    defer _ = c.eglDestroyImage(self.egl_display, image);
+    while (c.glGetError() != c.GL_NO_ERROR) {}
+    var texture: c.GLuint = 0;
+    c.glGenTextures(1, &texture);
+    if (texture == 0) return error.FailedToGenTexture;
+    errdefer c.glDeleteTextures(1, &texture);
+    c.glBindTexture(c.GL_TEXTURE_2D, texture);
+    defer c.glBindTexture(c.GL_TEXTURE_2D, 0);
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-    // TODO: If this fails then mark the window as failed and return error to client and destroy the window.
-    // Maybe dont create the window until this has been created.
-    c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, @intCast(graphics_window.width), @intCast(graphics_window.height), 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
-    c.glBindTexture(c.GL_TEXTURE_2D, 0);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+    self.glEGLImageTargetTexture2DOES(c.GL_TEXTURE_2D, image);
+    if (c.glGetError() != c.GL_NO_ERROR) return error.LinearTextureFailed;
+    // Do not accept storage that the driver cannot render into.
+    var previous: c.GLint = 0;
+    c.glGetIntegerv(c.GL_DRAW_FRAMEBUFFER_BINDING, &previous);
+    c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, self.framebuffer);
+    c.glFramebufferTexture2D(c.GL_DRAW_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, texture, 0);
+    const status = c.glCheckFramebufferStatus(c.GL_DRAW_FRAMEBUFFER);
+    c.glFramebufferTexture2D(c.GL_DRAW_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, 0, 0);
+    c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, @intCast(previous));
+    if (status != c.GL_FRAMEBUFFER_COMPLETE) return error.LinearFramebufferFailed;
+    return .{ .texture = texture, .buffer = .{ .fd = fd, .stride = stride } };
+}
 
-    self.clear_graphics_window(graphics_window);
-    graphics_window.recreate_texture = false;
+fn ensure_window_backing_texture(self: *Self, backing: *phx.Graphics.WindowBacking) void {
+    if (backing.texture_id != 0 or backing.width == 0 or backing.height == 0) return;
+    if (self.server.experimental_extensions and self.dri_card_fd >= 0) {
+        if (self.create_linear_texture(backing.width, backing.height, fourcc('A', 'R', '2', '4'))) |linear| {
+            backing.texture_id = linear.texture;
+            backing.linear_buffer = linear.buffer;
+            self.clear_window_backing(backing);
+            return;
+        } else |err| std.log.warn("linear window backing {d}x{d} unavailable: {s}; using GL texture", .{ backing.width, backing.height, @errorName(err) });
+    }
+    c.glGenTextures(1, &backing.texture_id);
+    if (backing.texture_id == 0) return;
+    c.glBindTexture(c.GL_TEXTURE_2D, backing.texture_id);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+    c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, @intCast(backing.width), @intCast(backing.height), 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
+    c.glBindTexture(c.GL_TEXTURE_2D, 0);
+    self.clear_window_backing(backing);
 }
 
 fn create_graphics_windows_textures_recursive(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow) void {
-    if (!graphics_window.input_only and (graphics_window.texture_id == 0 or graphics_window.recreate_texture))
-        self.create_graphics_windows_texture(graphics_window);
-
-    for (graphics_window.children.items) |child_window| {
-        self.create_graphics_windows_textures_recursive(child_window);
-    }
+    if (!graphics_window.input_only) self.ensure_window_backing_texture(graphics_window.render_backing);
+    for (graphics_window.children.items) |child_window| self.create_graphics_windows_textures_recursive(child_window);
 }
 
 fn rectangle_intersects(pos1: @Vector(2, i32), size1: @Vector(2, i32), pos2: @Vector(2, i32), size2: @Vector(2, i32)) bool {
@@ -565,26 +697,63 @@ fn end_stencil_clip(_: *Self, clip_rectangles: []const phx.Render.Rectangle) voi
 }
 
 fn perform_operations(self: *Self) void {
+    // Compact pending Presents in place. An untriggered external fence must
+    // never block the render thread or unrelated windows. Keep relative
+    // Present order for the same destination; ordinary drawing still runs.
+    var pending: usize = 0;
     for (self.operations.items) |*op| {
+        if (std.meta.activeTag(op.*) == .present_msc and self.current_msc < op.present_msc.target_msc) {
+            self.operations.items[pending] = op.*;
+            pending += 1;
+            continue;
+        }
+        if (std.meta.activeTag(op.*) == .present_pixmap) {
+            const po = &op.present_pixmap;
+            var blocked = self.current_msc < po.target_msc;
+            if (po.wait_fence) |fence| {
+                blocked = blocked or (!fence.removed.load(.acquire) and !fence.shm_fence.query());
+            }
+            for (self.operations.items[0..pending]) |earlier| {
+                if (std.meta.activeTag(earlier) == .present_pixmap and earlier.present_pixmap.window == po.window) { blocked = true; break; }
+            }
+            if (blocked) {
+                self.operations.items[pending] = op.*;
+                pending += 1;
+                continue;
+            }
+        }
         switch (op.*) {
+            .switch_window_backing => |po| {
+                delete_released_texture(po.window.render_backing);
+                po.window.render_backing = po.backing;
+                if (!po.window.input_only) self.ensure_window_backing_texture(po.backing);
+            },
             .put_image => |*po| self.perform_put_image(po),
             .copy_area => |*po| self.perform_copy_area(po),
             .present_pixmap => |*po| self.perform_present_pixmap(po),
+            .present_msc => |*po| {
+                po.actual_ust = phx.time.clock_get_monotonic_microseconds();
+                po.actual_msc = PresentClock.msc(po.actual_ust);
+                self.append_message(.{ .present_msc_finished = po.* });
+            },
             .fill_rectangles => |*po| self.perform_fill_rectangles(po),
             .composite => |*po| self.perform_composite(po),
             .trapezoids => |*po| self.perform_trapezoids(po),
             .composite_glyphs => |*po| self.perform_composite_glyphs(po),
         }
     }
-    self.operations.clearRetainingCapacity();
+    self.operations.items.len = pending;
+    // DisplayX11 has a periodic render timer, so shared memory changes are
+    // observed even when no new requests arrive.
+    if (pending != 0) self.dirty.store(true, .release);
 }
 
 fn perform_put_image(self: *Self, op: *phx.Graphics.PutImageOperation) void {
     defer self.append_message(.{ .put_image_finished = .{ .operation = op.* } });
 
     const texture_id = switch (op.drawable) {
-        .window => |window| window.texture_id,
-        .pixmap => |pixmap| pixmap.texture_id,
+        .window => |window| window.render_backing.texture_id,
+        .pixmap => |pixmap| pixmap.get_texture_id(),
     };
     if (texture_id == 0)
         return;
@@ -628,7 +797,7 @@ fn perform_put_image(self: *Self, op: *phx.Graphics.PutImageOperation) void {
     if (op.src_x == 0 and op.src_y == 0 and op.src_width == op.total_width and op.src_height == op.total_height) {
         c.glTexSubImage2D(c.GL_TEXTURE_2D, 0, op.dst_x, op.dst_y, op.total_width, op.total_height, texture_format, c.GL_UNSIGNED_BYTE, data_ptr);
     } else {
-        const depth_bytes_per_pixel: usize = @max(1, op.depth / 8);
+        const depth_bytes_per_pixel: usize = if (op.depth == 24) 4 else @max(1, op.depth / 8);
         for (0..op.src_height) |i| {
             var addr_num = @intFromPtr(data_ptr);
             addr_num += @as(usize, op.src_x) * depth_bytes_per_pixel;
@@ -760,24 +929,26 @@ fn perform_copy_area(self: *Self, op: *phx.Graphics.CopyAreaOperation) void {
 }
 
 fn perform_present_pixmap(self: *Self, op: *phx.Graphics.PresentPixmapOperation) void {
-    // TODO: Only render and remove items if target_msc is <= current_msc
-    op.actual_msc = self.current_msc;
     op.actual_ust = phx.time.clock_get_monotonic_microseconds();
+    op.actual_msc = PresentClock.msc(op.actual_ust);
     defer self.append_message(.{ .present_pixmap_finished = .{ .operation = op.* } });
 
-    if (op.pixmap.texture_id == 0)
+    if (op.wait_fence) |fence| {
+        if (fence.removed.load(.acquire) and !fence.shm_fence.query()) return;
+    }
+    if (op.window.render_backing.texture_id == 0 or op.pixmap.get_texture_id() == 0 or op.pixmap.get_texture_id() == op.window.render_backing.texture_id)
         return;
 
     // TODO: Dont do this copy if the pixmap fills the whole window. Instead draw the pixmap as the window.
     // TODO: If there is a fullscreen window (with no transparency) then present the pixmap directly on the screen instead of any copying.
     // TODO: Clear window background before copying if the pixmap has transparency and doesn't fill the whole window.
-    // TODO: Honor PresentPixmap valid_area / update_area regions for partial updates.
+    if (op.regions) |regions| if (regions.len == 0) return;
 
-    if (op.window.width == 0 or op.window.height == 0)
+    if (op.window.render_backing.width == 0 or op.window.render_backing.height == 0)
         return;
 
-    const win_w_i32: i32 = @intCast(op.window.width);
-    const win_h_i32: i32 = @intCast(op.window.height);
+    const win_w_i32: i32 = @intCast(op.window.render_backing.width);
+    const win_h_i32: i32 = @intCast(op.window.render_backing.height);
     const pix_w_i32: i32 = @intCast(op.pixmap.dmabuf_data.width);
     const pix_h_i32: i32 = @intCast(op.pixmap.dmabuf_data.height);
 
@@ -815,21 +986,21 @@ fn perform_present_pixmap(self: *Self, op: *phx.Graphics.PresentPixmapOperation)
     c.glPushMatrix();
     c.glLoadIdentity();
 
-    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, op.window.texture_id, 0);
-    c.glViewport(0, 0, @intCast(op.window.width), @intCast(op.window.height));
+    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, op.window.render_backing.texture_id, 0);
+    c.glViewport(0, 0, @intCast(op.window.render_backing.width), @intCast(op.window.render_backing.height));
 
     c.glMatrixMode(c.GL_PROJECTION);
     c.glLoadIdentity();
-    c.glOrtho(0.0, @floatFromInt(op.window.width), @floatFromInt(op.window.height), 0.0, -1.0, 1.0);
+    c.glOrtho(0.0, @floatFromInt(op.window.render_backing.width), @floatFromInt(op.window.render_backing.height), 0.0, -1.0, 1.0);
     c.glMatrixMode(c.GL_MODELVIEW);
-    c.glTranslatef(0.0, @floatFromInt(op.window.height), 0.0);
+    c.glTranslatef(0.0, @floatFromInt(op.window.render_backing.height), 0.0);
     c.glScalef(1.0, -1.0, 1.0);
 
     c.glUseProgram(0);
-    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+    c.glBlendFunc(c.GL_ONE, c.GL_ZERO);
 
     c.glActiveTexture(c.GL_TEXTURE0);
-    c.glBindTexture(c.GL_TEXTURE_2D, op.pixmap.texture_id);
+    c.glBindTexture(c.GL_TEXTURE_2D, op.pixmap.get_texture_id());
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
     c.glEnable(c.GL_TEXTURE_2D);
@@ -838,24 +1009,48 @@ fn perform_present_pixmap(self: *Self, op: *phx.Graphics.PresentPixmapOperation)
     const pix_h_f: f32 = @floatFromInt(op.pixmap.dmabuf_data.height);
     const tex_u0: f32 = @as(f32, @floatFromInt(src_x)) / pix_w_f;
     const tex_u1: f32 = @as(f32, @floatFromInt(src_x + copy_w_i32)) / pix_w_f;
-    const tex_v0: f32 = 1.0 - @as(f32, @floatFromInt(src_y)) / pix_h_f;
-    const tex_v1: f32 = 1.0 - @as(f32, @floatFromInt(src_y + copy_h_i32)) / pix_h_f;
+    const tex_v0: f32 = @as(f32, @floatFromInt(src_y + copy_h_i32)) / pix_h_f;
+    const tex_v1: f32 = @as(f32, @floatFromInt(src_y)) / pix_h_f;
 
     const vx0: f32 = @floatFromInt(dst_x);
     const vy0: f32 = @floatFromInt(dst_y);
     const vx1: f32 = @floatFromInt(dst_x + copy_w_i32);
     const vy1: f32 = @floatFromInt(dst_y + copy_h_i32);
 
-    c.glBegin(c.GL_QUADS);
-    c.glTexCoord2f(tex_u0, tex_v0);
-    c.glVertex2f(vx0, vy1);
-    c.glTexCoord2f(tex_u1, tex_v0);
-    c.glVertex2f(vx1, vy1);
-    c.glTexCoord2f(tex_u1, tex_v1);
-    c.glVertex2f(vx1, vy0);
-    c.glTexCoord2f(tex_u0, tex_v1);
-    c.glVertex2f(vx0, vy0);
-    c.glEnd();
+    // The backing texture's row zero is the top of the X drawable.
+    // Its FBO projection maps that row to GL y=0, so the scissor uses
+    // destination X coordinates directly (not the final screen's y flip).
+    c.glEnable(c.GL_SCISSOR_TEST);
+    const count = if (op.regions) |regions| regions.len else 1;
+    for (0..count) |i| {
+        var left = dst_x;
+        var top = dst_y;
+        var right = dst_x + copy_w_i32;
+        var bottom = dst_y + copy_h_i32;
+        if (op.regions) |regions| {
+            const rect = regions[i];
+            const rx = @as(i32, rect.x) + op.x_off;
+            const ry = @as(i32, rect.y) + op.y_off;
+            left = @max(left, rx);
+            top = @max(top, ry);
+            right = @min(right, rx + rect.width);
+            bottom = @min(bottom, ry + rect.height);
+        }
+        if (right <= left or bottom <= top) continue;
+        c.glScissor(left, top, right - left, bottom - top);
+        c.glBegin(c.GL_QUADS);
+        c.glTexCoord2f(tex_u0, tex_v0);
+        c.glVertex2f(vx0, vy1);
+        c.glTexCoord2f(tex_u1, tex_v0);
+        c.glVertex2f(vx1, vy1);
+        c.glTexCoord2f(tex_u1, tex_v1);
+        c.glVertex2f(vx1, vy0);
+        c.glTexCoord2f(tex_u0, tex_v1);
+        c.glVertex2f(vx0, vy0);
+        c.glEnd();
+        op.copied = true;
+    }
+    c.glDisable(c.GL_SCISSOR_TEST);
 
     c.glBindTexture(c.GL_TEXTURE_2D, 0);
 
@@ -867,7 +1062,28 @@ fn perform_present_pixmap(self: *Self, op: *phx.Graphics.PresentPixmapOperation)
     c.glBlendFuncSeparate(c.GL_SRC_ALPHA, c.GL_ONE_MINUS_SRC_ALPHA, c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     c.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+    c.glScissor(0, 0, @intCast(self.width), @intCast(self.height));
     c.glEnable(c.GL_SCISSOR_TEST);
+    // Conservative copy-mode synchronization: the source DMA-BUF cannot be
+    // reused by Mesa until our GPU has finished sampling it. This is NOT
+    // vblank completion; the display swap happens later.
+    if (op.copied) {
+        // The protocol thread emits DamageNotify on Present completion. Make
+        // the affected named ancestor image current before it can do so.
+        var ancestor: ?*phx.Graphics.GraphicsWindow = op.window;
+        var visible = true;
+        while (ancestor) |node| : (ancestor = node.parent_window) {
+            if (!node.mapped or node.delete) { visible = false; break; }
+        }
+        ancestor = if (visible) op.window else null;
+        while (ancestor) |node| : (ancestor = node.parent_window) {
+            if (node.named_backing != null) {
+                _ = self.refresh_named_backings(node, true);
+            }
+            if (node.manual_redirect) break;
+        }
+        c.glFinish();
+    }
 }
 
 fn perform_fill_rectangles(self: *Self, op: *phx.Graphics.FillRectanglesOperation) void {
@@ -1270,8 +1486,8 @@ fn pict_op_blend_factors(op: phx.Render.PictOp) struct { src: c_uint, dst: c_uin
 
 fn get_drawable_target_size(drawable: phx.Graphics.GraphicsDrawable) struct { texture_id: u32, width: u32, height: u32, depth: u8 } {
     return switch (drawable) {
-        .window => |window| .{ .texture_id = window.texture_id, .width = window.width, .height = window.height, .depth = 32 },
-        .pixmap => |pixmap| .{ .texture_id = pixmap.texture_id, .width = pixmap.dmabuf_data.width, .height = pixmap.dmabuf_data.height, .depth = pixmap.dmabuf_data.depth },
+        .window => |window| .{ .texture_id = window.render_backing.texture_id, .width = window.render_backing.width, .height = window.render_backing.height, .depth = 32 },
+        .pixmap => |pixmap| .{ .texture_id = pixmap.get_texture_id(), .width = pixmap.dmabuf_data.width, .height = pixmap.dmabuf_data.height, .depth = pixmap.dmabuf_data.depth },
     };
 }
 
@@ -1288,8 +1504,7 @@ fn depth_to_texture_format(depth: u8) c_uint {
         // pixel before upload (see perform_put_image), so the GL upload format is GL_RED.
         1, 8 => c.GL_RED,
         16 => c.GL_RG,
-        24 => c.GL_BGR,
-        32 => c.GL_BGRA,
+        24, 32 => c.GL_BGRA,
         else => {
             std.log.err("depth_to_texture_format: unsupported depth: {d}", .{depth});
             unreachable;
@@ -1310,63 +1525,118 @@ fn depth_to_internal_format(depth: u8) c_int {
     };
 }
 
-fn render_graphics_windows(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow, parent_pos: @Vector(2, i32), parent_size: @Vector(2, i32)) void {
+fn render_graphics_windows(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow, parent_pos: @Vector(2, i32), clip_start: @Vector(2, i32), clip_end: @Vector(2, i32), target_height: ?i32, include_redirected_root: bool) void {
     const pos = @Vector(2, i32){ parent_pos[0] + graphics_window.x, parent_pos[1] + graphics_window.y };
     const size = @Vector(2, i32){ @intCast(graphics_window.width), @intCast(graphics_window.height) };
 
-    if (!graphics_window.mapped)
+    if (!graphics_window.mapped or graphics_window.delete or (graphics_window.manual_redirect and !include_redirected_root))
         return;
 
-    if (!rectangle_intersects(pos, size, parent_pos, parent_size))
-        return;
+    const start = @max(pos, clip_start);
+    const end = @min(pos + size, clip_end);
+    const clip_size = end - start;
+    if (clip_size[0] <= 0 or clip_size[1] <= 0) return;
 
-    if (graphics_window.input_only) {
-        for (graphics_window.children.items) |child_window| {
-            const end_pos = @min(pos + size, parent_pos + parent_size);
-            const scissor_size = end_pos - pos;
-            self.render_graphics_windows(child_window, pos, scissor_size);
+    if (graphics_window.visual_shape) |rects| {
+        for (rects) |r| {
+            const offset: @Vector(2, i32) = .{ r.x, r.y };
+            const extent: @Vector(2, i32) = .{ r.width, r.height };
+            self.render_window_clipped(graphics_window, pos, size, @max(start, pos + offset), @min(end, pos + offset + extent), target_height);
         }
-        return;
+    } else self.render_window_clipped(graphics_window, pos, size, start, end, target_height);
+}
+
+fn render_window_clipped(self: *Self, graphics_window: *phx.Graphics.GraphicsWindow, pos: @Vector(2, i32), size: @Vector(2, i32), start: @Vector(2, i32), end: @Vector(2, i32), target_height: ?i32) void {
+    const clip_size = end - start;
+    if (clip_size[0] <= 0 or clip_size[1] <= 0) return;
+    if (!graphics_window.input_only and graphics_window.render_backing.texture_id != 0) {
+        const x: f32 = @floatFromInt(pos[0]);
+        const y: f32 = @floatFromInt(pos[1]);
+        const w: f32 = @floatFromInt(size[0]);
+        const h: f32 = @floatFromInt(size[1]);
+
+        // Named backing row zero is the X top row; the host framebuffer is flipped.
+        c.glScissor(start[0], if (target_height) |hgt| hgt - end[1] else start[1], clip_size[0], clip_size[1]);
+
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        c.glBindTexture(c.GL_TEXTURE_2D, graphics_window.render_backing.texture_id);
+        //std.log.info("texture: {d}", .{texture});
+
+        // XXX: Optimize. Use vertex buffers, etc.
+        c.glBegin(c.GL_QUADS);
+        {
+            c.glTexCoord2f(0.0, 0.0);
+            c.glVertex2f(x, y);
+
+            c.glTexCoord2f(1.0, 0.0);
+            c.glVertex2f(x + w, y);
+
+            c.glTexCoord2f(1.0, 1.0);
+            c.glVertex2f(x + w, y + h);
+
+            c.glTexCoord2f(0.0, 1.0);
+            c.glVertex2f(x, y + h);
+        }
+        c.glEnd();
     }
 
-    if (graphics_window.texture_id == 0)
-        return;
-
-    const x: f32 = @floatFromInt(pos[0]);
-    const y: f32 = @floatFromInt(pos[1]);
-    const w: f32 = @floatFromInt(size[0]);
-    const h: f32 = @floatFromInt(size[1]);
-
-    const framebuffer_height: i32 = @intCast(self.height);
-    c.glScissor(parent_pos[0], framebuffer_height - parent_pos[1] - parent_size[1], parent_size[0], parent_size[1]);
-
-    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-    c.glBindTexture(c.GL_TEXTURE_2D, graphics_window.texture_id);
-    //std.log.info("texture: {d}", .{texture});
-
-    // XXX: Optimize. Use vertex buffers, etc.
-    c.glBegin(c.GL_QUADS);
-    {
-        c.glTexCoord2f(0.0, 0.0);
-        c.glVertex2f(x, y);
-
-        c.glTexCoord2f(1.0, 0.0);
-        c.glVertex2f(x + w, y);
-
-        c.glTexCoord2f(1.0, 1.0);
-        c.glVertex2f(x + w, y + h);
-
-        c.glTexCoord2f(0.0, 1.0);
-        c.glVertex2f(x, y + h);
+    // Render overlay after all regular siblings, regardless of stack order.
+    for ([_]bool{ false, true }) |overlay_pass| {
+        for (graphics_window.children.items) |child_window| {
+            if (child_window.composite_overlay != overlay_pass) continue;
+            self.render_graphics_windows(child_window, pos, start, end, target_height, false);
+        }
     }
-    c.glEnd();
+}
 
-    // XXX: Don't render windows that are covered by other windows
-    for (graphics_window.children.items) |child_window| {
-        const end_pos = @min(pos + size, parent_pos + parent_size);
-        const scissor_size = end_pos - pos;
-        self.render_graphics_windows(child_window, pos, scissor_size);
+// Recompose named windows after drawing operations, before exporting or swapping.
+// The normal window texture remains independent, so child movement/unmapping
+// cannot permanently stamp pixels into its parent's own backing.
+fn refresh_named_backings(self: *Self, node: *phx.Graphics.GraphicsWindow, ancestors_mapped: bool) bool {
+    if (!ancestors_mapped or !node.mapped or node.delete) return false;
+    var refreshed = false;
+    for (node.children.items) |child| {
+        if (self.refresh_named_backings(child, true)) refreshed = true;
     }
+    const backing = node.named_backing orelse return refreshed;
+    self.ensure_window_backing_texture(backing);
+    if (backing.texture_id == 0) return refreshed;
+    const width: i32 = @intCast(backing.width);
+    const height: i32 = @intCast(backing.height);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.framebuffer);
+    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, backing.texture_id, 0);
+    if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        std.log.warn("Composite named backing framebuffer incomplete for 0x{x}", .{@backingInt(node.id)});
+        return refreshed;
+    }
+    c.glViewport(0, 0, width, height);
+    c.glDisable(c.GL_SCISSOR_TEST);
+    c.glClearColor(0, 0, 0, 0);
+    c.glClear(c.GL_COLOR_BUFFER_BIT);
+    c.glEnable(c.GL_SCISSOR_TEST);
+    c.glMatrixMode(c.GL_PROJECTION);
+    c.glPushMatrix();
+    c.glLoadIdentity();
+    c.glOrtho(0, @floatFromInt(width), 0, @floatFromInt(height), -1, 1);
+    c.glMatrixMode(c.GL_MODELVIEW);
+    c.glPushMatrix();
+    c.glLoadIdentity();
+    c.glUseProgram(0);
+    c.glActiveTexture(c.GL_TEXTURE0);
+    c.glEnable(c.GL_TEXTURE_2D);
+    c.glEnable(c.GL_BLEND);
+    c.glColor4f(1, 1, 1, 1);
+    self.render_graphics_windows(node, .{ -node.x, -node.y }, .{ 0, 0 }, .{ width, height }, null, true);
+    c.glBindTexture(c.GL_TEXTURE_2D, 0);
+    c.glMatrixMode(c.GL_PROJECTION);
+    c.glPopMatrix();
+    c.glMatrixMode(c.GL_MODELVIEW);
+    c.glPopMatrix();
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+    c.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+    c.glScissor(0, 0, @intCast(self.width), @intCast(self.height));
+    return true;
 }
 
 pub fn make_current_thread_active(self: *Self) !void {
@@ -1383,31 +1653,128 @@ pub fn make_current_thread_inactive(self: *Self) !void {
     }
 }
 
+/// The server thread waits for the display thread, which owns the EGL context.
+/// The mutex protects the stack job, including cancellation after poll timeout.
+/// The server retains the pixmap resource throughout this synchronous request.
+pub fn export_pixmap(self: *Self, pixmap: *phx.Pixmap) !phx.Graphics.DmabufExport {
+    const fd = try phx.os.eventfd(0, std.os.linux.EFD.CLOEXEC);
+    defer phx.os.close(fd);
+    var job: ExportJob = .{ .pixmap = pixmap, .event_fd = fd };
+    self.mutex.lockUncancelable(self.io);
+    if (self.export_job != null) {
+        self.mutex.unlock(self.io);
+        return error.ExportBusy;
+    }
+    self.export_job = &job;
+    self.dirty.store(true, .release);
+    self.mutex.unlock(self.io);
+    var poll_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&poll_fds, 500) catch 0;
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    // If the display stopped, cancel before the stack job goes out of scope.
+    if (self.export_job == &job) self.export_job = null;
+    return job.result orelse error.ExportUnavailable;
+}
+
+fn export_texture(self: *Self, pixmap: *phx.Pixmap) !phx.Graphics.DmabufExport {
+    const texture = pixmap.get_texture_id();
+    if (texture == 0 or pixmap.shm_segment != null) return error.ExportUnavailable;
+    const linear = if (pixmap.window_backing) |backing| backing.linear_buffer else pixmap.linear_buffer;
+    if (linear) |buffer| {
+        if (pixmap.dmabuf_data.depth != 24 and pixmap.dmabuf_data.depth != 32) return error.InvalidDepth;
+        c.glFinish();
+        return buffer.export_fd();
+    }
+    const extensions = c.eglQueryString(self.egl_display, c.EGL_EXTENSIONS) orelse return error.ExportUnavailable;
+    var tokens = std.mem.tokenizeScalar(u8, std.mem.span(extensions), ' ');
+    var supported = false;
+    while (tokens.next()) |token| {
+        if (std.mem.eql(u8, token, "EGL_MESA_image_dma_buf_export")) supported = true;
+    }
+    if (!supported) return error.ExportUnavailable;
+    if (self.export_query == null) self.export_query = @ptrCast(c.eglGetProcAddress("eglExportDMABUFImageQueryMESA") orelse return error.ExportUnavailable);
+    if (self.export_image == null) self.export_image = @ptrCast(c.eglGetProcAddress("eglExportDMABUFImageMESA") orelse return error.ExportUnavailable);
+    const attrs = [_]c.EGLAttrib{ c.EGL_IMAGE_PRESERVED, c.EGL_TRUE, c.EGL_NONE };
+    const image = c.eglCreateImage(self.egl_display, self.egl_context, c.EGL_GL_TEXTURE_2D,
+        @ptrFromInt(@as(usize, texture)), &attrs) orelse return error.ExportUnavailable;
+    defer _ = c.eglDestroyImage(self.egl_display, image);
+    var format: c_int = 0;
+    var planes: c_int = 0;
+    var out: phx.Graphics.DmabufExport = .{};
+    errdefer out.deinit();
+    // EGL may report a modifier per plane. Supply room for all four.
+    var modifiers: [4]u64 = @splat(0);
+    if (self.export_query.?(self.egl_display, image, &format, &planes, &modifiers[0]) != c.EGL_TRUE)
+        return error.ExportUnavailable;
+    if (planes < 1 or planes > 4) return error.ExportUnavailable;
+    const depth = pixmap.dmabuf_data.depth;
+    const expected = try depth_to_fourcc(depth);
+    // Depth 24 ignores the alpha byte; ARGB and XRGB have the same RGB layout.
+    if (@as(u32, @bitCast(format)) != expected and !(depth == 24 and @as(u32, @bitCast(format)) == fourcc('A','R','2','4'))) {
+        std.log.err("DMA-BUF format mismatch for pixmap 0x{x}: depth={d}, actual=0x{x}, expected=0x{x}", .{ @backingInt(pixmap.id), depth, @as(u32, @bitCast(format)), expected });
+        return error.ExportUnavailable;
+    }
+    if (pixmap.dmabuf_data.bpp != (if (depth == 16) @as(u8, 16) else 32)) return error.ExportUnavailable;
+    out.count = @intCast(planes);
+    out.modifier = modifiers[0];
+    var strides: [4]c.EGLint = @splat(0);
+    var offsets: [4]c.EGLint = @splat(0);
+    c.glFinish(); // all previously queued drawing is visible before export
+    if (self.export_image.?(self.egl_display, image, &out.fds, &strides, &offsets) != c.EGL_TRUE)
+        return error.ExportUnavailable;
+    for (0..out.count) |i| {
+        // Missing per-plane fds are not supported in this first implementation.
+        if (out.fds[i] < 0 or strides[i] <= 0 or offsets[i] < 0) return error.ExportUnavailable;
+        out.strides[i] = @intCast(strides[i]);
+        out.offsets[i] = @intCast(offsets[i]);
+    }
+    return out;
+}
+
+fn finish_export(self: *Self) void {
+    const job = self.export_job orelse return;
+    self.export_job = null;
+    job.result = self.export_texture(job.pixmap) catch |err| blk: {
+        std.log.err("DMA-BUF export failed for pixmap 0x{x}: depth={d}, bpp={d}, {s}", .{ @backingInt(job.pixmap.id), job.pixmap.dmabuf_data.depth, job.pixmap.dmabuf_data.bpp, @errorName(err) });
+        break :blk null;
+    };
+    const one: u64 = 1;
+    _ = phx.os.write(job.event_fd, std.mem.asBytes(&one)) catch 0;
+}
+
 pub fn update(self: *Self) void {
     _ = self;
 }
 
 pub fn render(self: *Self) void {
+    self.mutex.lockUncancelable(self.io);
     self.run_graphics_updates();
+    self.current_msc = PresentClock.msc(phx.time.clock_get_monotonic_microseconds());
 
     if (self.dirty.load(.acquire)) {
         self.dirty.store(false, .release);
-        self.current_msc +%= 1;
 
         c.glClearColor(0.0, 0.47450, 0.73725, 1.0);
         c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT | c.GL_STENCIL_BUFFER_BIT);
 
-        self.mutex.lockUncancelable(self.io);
         if (self.root_window) |root_window| {
             self.perform_operations();
-            self.render_graphics_windows(root_window, @Vector(2, i32){ 0, 0 }, @Vector(2, i32){ @intCast(self.width), @intCast(self.height) });
+            // Conservative synchronization for cross-process DMA-BUF sampling.
+            if (self.refresh_named_backings(root_window, true)) c.glFinish();
+            self.render_graphics_windows(root_window, @Vector(2, i32){ 0, 0 }, @Vector(2, i32){ 0, 0 }, @Vector(2, i32){ @intCast(self.width), @intCast(self.height) }, @as(i32, @intCast(self.height)), false);
             c.glBindTexture(c.GL_TEXTURE_2D, 0);
             c.glScissor(0, 0, @intCast(self.width), @intCast(self.height));
         }
+        self.finish_export();
         self.mutex.unlock(self.io);
 
-        _ = c.eglSwapBuffers(self.egl_display, self.egl_surface);
-    }
+        if (self.software_output) |*output| {
+            output.present(self.allocator, self.width, self.height);
+        } else {
+            _ = c.eglSwapBuffers(self.egl_display, self.egl_surface);
+        }
+    } else self.mutex.unlock(self.io);
 
     self.server.append_message(&.{
         .vsync_finished = .{
@@ -1453,12 +1820,15 @@ pub fn create_window(self: *Self, window: *const phx.Window) !*phx.Graphics.Grap
     const graphics_window = try self.allocator.create(phx.Graphics.GraphicsWindow);
     errdefer self.allocator.destroy(graphics_window);
 
+    const backing = try phx.Graphics.WindowBacking.create(self.allocator, window.attributes.geometry.width, window.attributes.geometry.height, pixel_to_color_vec(window.attributes.background_pixel));
+    errdefer _ = backing.release();
     // TODO: Render window.attributes.background_pixmap
 
     graphics_window.* = .{
         .id = window.id,
         .parent_window = parent_window,
-        .texture_id = 0,
+        .backing = backing,
+        .render_backing = backing,
         .x = window.attributes.geometry.x,
         .y = window.attributes.geometry.y,
         .width = window.attributes.geometry.width,
@@ -1466,11 +1836,13 @@ pub fn create_window(self: *Self, window: *const phx.Window) !*phx.Graphics.Grap
         .background_color = pixel_to_color_vec(window.attributes.background_pixel),
         .mapped = window.attributes.mapped,
         .input_only = window.attributes.class == .input_only,
+        .composite_overlay = window.composite_overlay,
     };
 
     if (parent_window) |parent|
         try parent.children.append(self.allocator, graphics_window);
 
+    backing.ref(); // renderer reference, after all fallible allocations
     if (self.root_window == null) {
         std.debug.assert(parent_window == null);
         self.root_window = graphics_window;
@@ -1480,12 +1852,27 @@ pub fn create_window(self: *Self, window: *const phx.Window) !*phx.Graphics.Grap
     return graphics_window;
 }
 
-pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) void {
+pub fn move_in_tree(self: *Self, window: *phx.Window, parent: *phx.Window, next: ?*phx.Window) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const node = window.graphics_window;
+    const old = node.parent_window.?;
+    const dest = parent.graphics_window;
+    if (dest != old) try dest.children.ensureUnusedCapacity(self.allocator, 1);
+    _ = old.children.orderedRemove(std.mem.indexOfScalar(*phx.Graphics.GraphicsWindow, old.children.items, node).?);
+    const index = if (next) |n| std.mem.indexOfScalar(*phx.Graphics.GraphicsWindow, dest.children.items, n.graphics_window).? else dest.children.items.len;
+    dest.children.insertAssumeCapacity(index, node);
+    node.parent_window = dest;
+    self.dirty.store(true, .release);
+}
+
+pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) !void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
-    if (geometry.width != window.graphics_window.width or geometry.height != window.graphics_window.height)
-        window.graphics_window.recreate_texture = true;
+    const node = window.graphics_window;
+    if (geometry.width != node.width or geometry.height != node.height)
+        try self.switch_window_backing(node, geometry.width, geometry.height);
 
     window.graphics_window.x = geometry.x;
     window.graphics_window.y = geometry.y;
@@ -1495,11 +1882,79 @@ pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry
     self.dirty.store(true, .release);
 }
 
+/// Caller holds mutex. Queue the generation transition in draw request order;
+/// a NameWindowPixmap request immediately observes the new protocol generation.
+fn switch_window_backing(self: *Self, node: *phx.Graphics.GraphicsWindow, width: u32, height: u32) !void {
+    const next = try phx.Graphics.WindowBacking.create(self.allocator, width, height, node.background_color);
+    errdefer _ = next.release();
+    try self.operations.append(self.allocator, .{ .switch_window_backing = .{ .window = node, .backing = next } });
+    next.ref(); // queued renderer reference
+    // The current backing must also be held by the renderer or its queue.
+    const old_texture = node.backing.release();
+    std.debug.assert(old_texture == 0);
+    node.backing = next;
+    self.retire_named_backing(node);
+}
+
+pub fn set_window_mapped(self: *Self, window: *phx.Window, mapped: bool) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const node = window.graphics_window;
+    // The exported image is separate from the drawable now. Freeze old names
+    // on unmap without throwing away the window's own pixels (e.g. reparent).
+    if (!mapped and node.mapped) self.retire_named_backing(node);
+    node.mapped = mapped;
+    self.dirty.store(true, .release);
+}
+
+pub fn set_visual_shape(self: *Self, window: *phx.Window, shape: ?[]phx.Render.Rectangle) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (window.graphics_window.visual_shape) |old| self.allocator.free(old);
+    window.graphics_window.visual_shape = shape;
+    self.dirty.store(true, .release);
+}
+
+pub fn set_manual_redirect(self: *Self, window: *phx.Window, redirected: bool) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    window.graphics_window.manual_redirect = redirected;
+    self.dirty.store(true, .release);
+}
+
 pub fn destroy_window(self: *Self, window: *phx.Window) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
     window.graphics_window.delete = true;
+    self.dirty.store(true, .release);
+}
+
+// Retain old named generations through their pixmap references. Only the
+// graphics thread may delete the texture; protocol thread queues deletion.
+fn retire_named_backing(self: *Self, node: *phx.Graphics.GraphicsWindow) void {
+    const backing = node.named_backing orelse return;
+    node.named_backing = null;
+    const texture = backing.release();
+    if (texture != 0) self.textures_to_delete.append(self.allocator, texture) catch |err| {
+        std.log.err("Failed to retire Composite texture: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn name_window_pixmap(self: *Self, window: *phx.Window, pixmap: *phx.Pixmap) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    // All names for one mapped size share the same live subtree image.
+    try self.pixmap_to_import.ensureUnusedCapacity(self.allocator, 1);
+    const node = window.graphics_window;
+    const backing = if (node.named_backing) |existing| existing else blk: {
+        const created = try phx.Graphics.WindowBacking.create(self.allocator, node.width, node.height, node.background_color);
+        node.named_backing = created;
+        break :blk created;
+    };
+    self.pixmap_to_import.appendAssumeCapacity(pixmap);
+    backing.ref();
+    pixmap.window_backing = backing;
     self.dirty.store(true, .release);
 }
 
@@ -1536,6 +1991,14 @@ pub fn destroy_pixmap(self: *Self, pixmap: *phx.Pixmap) void {
         }
     }
 
+    if (pixmap.window_backing) |backing| {
+        const texture = backing.release();
+        pixmap.window_backing = null;
+        if (texture != 0) self.textures_to_delete.append(self.allocator, texture) catch |err| {
+            std.log.err("Failed to queue named pixmap texture for deletion: {s}", .{@errorName(err)});
+        };
+    }
+
     if (pixmap.texture_id > 0) {
         self.textures_to_delete.append(self.allocator, pixmap.texture_id) catch |err| {
             std.log.err("GraphicsEgl.destroy_pixmap: failed to add pixmap texture {d} to textures to delete, error: {s}", .{ pixmap.texture_id, @errorName(err) });
@@ -1552,10 +2015,16 @@ pub fn present_pixmap(
     window: *const phx.Window,
     serial: phx.x11.Card32,
     target_msc: u64,
+    divisor: u64,
+    remainder: u64,
+    immediate: bool,
+    regions: ?[]const phx.Render.Rectangle,
     x_off: i16,
     y_off: i16,
     notifies: []const phx.Graphics.PresentNotify,
     notifies_allocator: ?std.mem.Allocator,
+    wait_fence: ?*phx.Fence,
+    idle_fence: ?*phx.Fence,
 ) !void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
@@ -1564,14 +2033,32 @@ pub fn present_pixmap(
         .pixmap = pixmap,
         .window = window.graphics_window,
         .window_id = window.id,
+        .window_generation = window.generation,
+        .wait_fence = wait_fence,
+        .idle_fence = idle_fence,
         .serial = serial,
-        .target_msc = target_msc,
+        .target_msc = PresentClock.deadline(PresentClock.msc(phx.time.clock_get_monotonic_microseconds()), target_msc, divisor, remainder, immediate),
+        .regions = regions,
+        .region_allocator = self.server.allocator,
         .x_off = x_off,
         .y_off = y_off,
         .notifies = notifies,
         .notifies_allocator = notifies_allocator,
     } });
     pixmap.ref();
+    if (wait_fence) |fence| fence.ref();
+    if (idle_fence) |fence| fence.ref();
+    self.dirty.store(true, .release);
+}
+
+pub fn notify_msc(self: *Self, window: *const phx.Window, serial: u32, target: u64, divisor: u64, remainder: u64) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    try self.operations.append(self.allocator, .{ .present_msc = .{
+        .window = window.graphics_window, .window_id = window.id,
+        .window_generation = window.generation, .serial = serial,
+        .target_msc = PresentClock.deadline(PresentClock.msc(phx.time.clock_get_monotonic_microseconds()), target, divisor, remainder, divisor == 0),
+    } });
     self.dirty.store(true, .release);
 }
 
@@ -2292,6 +2779,10 @@ fn create_texture_from_dmabuf(self: *Self, pixmap: *const phx.Pixmap) !u32 {
 
 fn create_textures_from_dmabufs(self: *Self) void {
     for (self.pixmap_to_import.items) |pixmap_to_import| {
+        if (pixmap_to_import.window_backing) |backing| {
+            self.ensure_window_backing_texture(backing);
+            continue;
+        }
         if (pixmap_to_import.dmabuf_data.num_items == 0) {
             // Pixmaps without a dmabuf backing (SHM-backed, core CreatePixmap, etc.)
             // get a plain GL texture allocated here so PutImage and Composite can use them.
@@ -2318,6 +2809,23 @@ fn create_plain_pixmap_texture(self: *Self, pixmap: *phx.Pixmap) !void {
     if (width == 0 or height == 0)
         return error.InvalidPixmapDimensions;
 
+    if (self.server.experimental_extensions and self.dri_card_fd >= 0 and pixmap.shm_segment == null and (depth == 24 or depth == 32)) {
+        if (self.create_linear_texture(width, height, try depth_to_fourcc(depth))) |linear| {
+            pixmap.texture_id = linear.texture;
+            pixmap.linear_buffer = linear.buffer;
+            var prev_fb: c.GLint = 0;
+            c.glGetIntegerv(c.GL_DRAW_FRAMEBUFFER_BINDING, &prev_fb);
+            c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, self.framebuffer);
+            c.glFramebufferTexture2D(c.GL_DRAW_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, linear.texture, 0);
+            const scissor = c.glIsEnabled(c.GL_SCISSOR_TEST);
+            c.glDisable(c.GL_SCISSOR_TEST);
+            c.glClearColor(0, 0, 0, 0);
+            c.glClear(c.GL_COLOR_BUFFER_BIT);
+            if (scissor != 0) c.glEnable(c.GL_SCISSOR_TEST);
+            c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, @intCast(prev_fb));
+            return;
+        } else |err| std.log.warn("linear core pixmap 0x{x} unavailable: {s}; using GL texture", .{ @backingInt(pixmap.id), @errorName(err) });
+    }
     var texture: c.GLuint = 0;
     c.glGenTextures(1, &texture);
     if (texture == 0) return error.FailedToGenTexture;
@@ -2379,10 +2887,7 @@ fn process_pending_textures_to_delete(self: *Self) void {
 }
 
 fn run_graphics_updates(self: *Self) void {
-    // TODO: Instead of locking all of the operations, copy the data (dmabufs to import) and unlock immediately?
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-
+    // Caller holds the mutex across updates and draw operations.
     self.create_textures_from_dmabufs();
     self.process_pending_textures_to_delete();
     self.refresh_shm_pixmap_textures();

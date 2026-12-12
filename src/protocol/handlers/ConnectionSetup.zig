@@ -106,6 +106,8 @@ pub fn handle_connection_setup_request(server: *phx.Server, client: *phx.Client,
         },
     };
 
+    var argb_visual_types = visual_types;
+    if (server.experimental_extensions) argb_visual_types[0].visual = phx.Server.screen_argb_visual_id;
     var depths = [_]Depth{
         .{
             .depth = 24,
@@ -113,7 +115,7 @@ pub fn handle_connection_setup_request(server: *phx.Server, client: *phx.Client,
         },
         .{
             .depth = 32,
-            .visual_types = .{ .items = &visual_types },
+            .visual_types = .{ .items = &argb_visual_types },
         },
     };
 
@@ -148,8 +150,8 @@ pub fn handle_connection_setup_request(server: *phx.Server, client: *phx.Client,
         .bitmap_format_bit_order = .least_significant, // TODO: Big-endian?
         .bitmap_format_scanline_unit = 32,
         .bitmap_format_scanline_pad = 32,
-        .min_keycode = server.input.get_min_keycode(),
-        .max_keycode = server.input.get_max_keycode(),
+        .min_keycode = @fromBackingInt(server.display.get_keycode_range()[0]),
+        .max_keycode = @fromBackingInt(server.display.get_keycode_range()[1]),
         .vendor = .{ .items = @constCast(phx.Server.vendor) },
         .pixmap_formats = .{ .items = &pixmap_formats },
         .screens = .{ .items = &screens },

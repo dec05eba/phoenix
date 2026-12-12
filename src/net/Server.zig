@@ -9,6 +9,8 @@ pub const vendor = "Phoenix";
 
 pub const screen_true_color_visual_id: x11.VisualId = @fromBackingInt(0x21);
 const screen_true_color_visual = phx.Visual.create_true_color(screen_true_color_visual_id);
+pub const screen_argb_visual_id: x11.VisualId = @fromBackingInt(0x22);
+const screen_argb_visual = phx.Visual.create_true_color(screen_argb_visual_id);
 
 pub const screen_true_color_colormap_id: x11.ColormapId = @fromBackingInt(0x20);
 const screen_true_color_colormap = phx.Colormap{
@@ -27,6 +29,7 @@ io: std.Io,
 root_client: *phx.Client,
 root_window: *phx.Window,
 listen_socket: std.posix.socket_t,
+private_listener: bool,
 epoll_fd: std.posix.fd_t,
 epoll_events: [32]std.os.linux.epoll_event = undefined,
 signal_fd: std.posix.fd_t,
@@ -46,6 +49,13 @@ input_focus: phx.InputFocus = .{
     .last_focus_change_time = @fromBackingInt(1),
 },
 keyboard_grabbed: bool = false,
+pointer_grab: ?PointerGrab = null,
+last_pointer_grab_time: x11.Timestamp = .current_time,
+passive_pointer_grabs: std.ArrayListUnmanaged(PassivePointerGrab) = .empty,
+pointer_pending: std.ArrayListUnmanaged(PointerEvent) = .empty,
+
+server_grab_owner: ?*phx.Client = null,
+deferred_client_input: bool = false,
 
 installed_colormaps: std.ArrayListUnmanaged(phx.Colormap) = .empty,
 started_time_seconds: f64,
@@ -66,6 +76,13 @@ keys_pressed: KeysPressed = .{},
 
 all_shm_segments: std.ArrayListUnmanaged(phx.ShmSegment) = .empty,
 
+experimental_extensions: bool = false,
+next_window_generation: u64 = 1,
+composite_overlay: ?*phx.Window = null,
+composite_overlay_clients: std.ArrayListUnmanaged(*phx.Client) = .empty,
+composite_redirects: std.ArrayListUnmanaged(phx.Composite.Subscription) = .empty,
+damage_objects: std.ArrayListUnmanaged(*phx.Damage.Damage) = .empty,
+
 xfixes_selection_subscriptions: std.ArrayListUnmanaged(XFixesSelectionSubscription) = .empty,
 
 pub const XFixesSelectionSubscription = struct {
@@ -76,14 +93,16 @@ pub const XFixesSelectionSubscription = struct {
 };
 
 /// The server will catch sigint and close down (if |run| has been executed)
-pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
+pub fn create(allocator: std.mem.Allocator, io: std.Io, private_listener: bool) !*Self {
     var self = try allocator.create(Self);
     errdefer allocator.destroy(self);
 
     const started_time_seconds = phx.time.clock_get_monotonic_seconds();
 
-    phx.os.unlink(unix_domain_socket_path) catch {}; // TODO: Dont just remove the file? what if it's used by something else. I guess they will have a reference to it so it wont get deleted?
-    const listen_socket = try phx.os.listen_unix_socket(unix_domain_socket_path);
+    // The Compiz supervisor passes a pre-bound nonblocking socket as stdin.
+    // Never unlink another server's socket to acquire a display number.
+    const listen_socket = if (private_listener) @as(std.posix.socket_t, 0) else try phx.os.listen_unix_socket(unix_domain_socket_path);
+    errdefer if (!private_listener) phx.os.unlink(unix_domain_socket_path) catch {};
     var listen_socket_owned = true;
     errdefer if (listen_socket_owned) phx.os.close(listen_socket);
 
@@ -138,6 +157,7 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
         .root_client = undefined,
         .root_window = undefined,
         .listen_socket = listen_socket,
+        .private_listener = private_listener,
         .epoll_fd = epoll_fd,
         .signal_fd = signal_fd,
         .event_fd = event_fd,
@@ -176,7 +196,16 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
 pub fn destroy(self: *Self) void {
     self.shutting_down.store(true, .release);
     self.cleanup_messages_resources();
+    if (self.composite_overlay) |overlay| {
+        overlay.remove_from_owner_recursive();
+        overlay.destroy();
+    }
+    self.composite_overlay_clients.deinit(self.allocator);
     self.client_manager.deinit();
+    self.passive_pointer_grabs.deinit(self.allocator);
+    self.pointer_pending.deinit(self.allocator);
+    self.damage_objects.deinit(self.allocator);
+    self.composite_redirects.deinit(self.allocator);
     self.atom_manager.deinit();
     self.selection_owner_manager.deinit();
     self.installed_colormaps.deinit(self.allocator);
@@ -190,7 +219,7 @@ pub fn destroy(self: *Self) void {
     phx.os.close(self.epoll_fd);
     phx.os.close(self.signal_fd);
     phx.os.close(self.event_fd);
-    phx.os.unlink(unix_domain_socket_path) catch {};
+    if (!self.private_listener) phx.os.unlink(unix_domain_socket_path) catch {};
     self.allocator.destroy(self);
 }
 
@@ -205,6 +234,7 @@ fn epoll_add_input(epoll_fd: std.posix.fd_t, fd: std.posix.fd_t) !void {
 fn create_sigint_signal_fd() !std.posix.fd_t {
     var signal_mask = std.mem.zeroes(std.os.linux.sigset_t);
     std.os.linux.sigaddset(&signal_mask, std.posix.SIG.INT);
+    std.os.linux.sigaddset(&signal_mask, std.posix.SIG.TERM);
     _ = std.os.linux.sigprocmask(std.posix.SIG.BLOCK, &signal_mask, null);
 
     const signal_fd = std.os.linux.signalfd(-1, &signal_mask, 0);
@@ -274,7 +304,7 @@ fn create_root_window(self: *Self) !*phx.Window {
 }
 
 pub fn run(self: *Self) !void {
-    std.log.defaultLog(.info, .default, "Phoenix is now running at {s}. You can connect to it by setting the DISPLAY environment variable to :4, for example \"DISPLAY=:4 glxgears\"", .{unix_domain_socket_path});
+    if (!self.private_listener) std.log.defaultLog(.info, .default, "Phoenix is now running at {s}. You can connect to it by setting the DISPLAY environment variable to :4, for example \"DISPLAY=:4 glxgears\"", .{unix_domain_socket_path});
 
     self.running = true;
 
@@ -296,7 +326,7 @@ pub fn run(self: *Self) !void {
                 }
             } else if (epoll_event.data.fd == self.signal_fd) {
                 if (epoll_event.events & std.os.linux.EPOLL.IN != 0) {
-                    std.log.info("Received SIGINT signal, stopping " ++ vendor, .{});
+                    std.log.info("Received shutdown signal, stopping " ++ vendor, .{});
                     self.running = false;
                 }
             } else if (epoll_event.data.fd == self.listen_socket) {
@@ -304,20 +334,20 @@ pub fn run(self: *Self) !void {
                     std.log.err("Connection from client failed, error: {s}", .{@errorName(err)});
                 };
             } else if (epoll_event.events & std.os.linux.EPOLL.IN != 0) {
-                var client = self.client_manager.get_client_by_fd(epoll_event.data.fd) orelse {
+                const client = self.client_manager.get_client_by_fd(epoll_event.data.fd) orelse {
                     std.log.err("Got input data from an unknown client: {d}", .{epoll_event.data.fd});
                     continue;
                 };
 
-                client.read_client_data_to_buffer() catch |err| {
-                    std.log.err("Failed to add data to client buffer, disconnecting client. Error: {s}", .{@errorName(err)});
-                    _ = remove_client(self, client.socket);
+                if (!self.service_client_input(client))
                     continue;
-                };
-
-                if (!process_all_client_requests(self, client))
-                    continue;
-            } else if (epoll_event.events & std.os.linux.EPOLL.OUT != 0) {
+            }
+            // A deferred read must not prevent queued replies from draining.
+            if (epoll_event.events & std.os.linux.EPOLL.OUT != 0 and
+                epoll_event.data.fd != self.listen_socket and
+                epoll_event.data.fd != self.signal_fd and
+                epoll_event.data.fd != self.event_fd)
+            {
                 var client = self.client_manager.get_client_by_fd(epoll_event.data.fd) orelse {
                     std.log.err("Output data is ready for an unknown client: {d}", .{epoll_event.data.fd});
                     continue;
@@ -343,13 +373,60 @@ pub fn run(self: *Self) !void {
                     continue;
                 }
             }
-        }
 
-        if (!self.display.is_running()) {
-            std.log.info("Server: display closed, shutting down the server...", .{});
-            self.running = false;
-            break;
+            if (!self.display.is_running()) {
+                std.log.info("Server: display closed, shutting down the server...", .{});
+                self.running = false;
+                break;
+            }
         }
+        if (self.running) self.resume_deferred_input();
+    }
+}
+
+pub fn grab_server(self: *Self, client: *phx.Client) void {
+    // X11 server grabs are not recursive. A second GrabServer by the
+    // owner has no effect; a single UngrabServer releases the grab.
+    if (self.server_grab_owner == null) self.server_grab_owner = client;
+}
+
+pub fn ungrab_server(self: *Self, client: *phx.Client) void {
+    if (self.server_grab_owner == client) self.server_grab_owner = null;
+}
+
+fn service_client_input(self: *Self, client: *phx.Client) bool {
+    if (self.server_grab_owner) |owner| {
+        if (owner != client) {
+            // Do not drain the peer socket while grabbed: kernel backpressure
+            // avoids overflowing the bounded client request buffer. EPOLLET
+            // requires an explicit retry when the grab is released.
+            client.input_deferred = true;
+            self.deferred_client_input = true;
+            return true;
+        }
+    }
+    client.input_deferred = false;
+    client.read_client_data_to_buffer() catch |err| {
+        std.log.err("Failed to add data to client buffer, disconnecting client. Error: {s}", .{@errorName(err)});
+        _ = remove_client(self, client.socket);
+        return false;
+    };
+    return process_all_client_requests(self, client);
+}
+
+fn resume_deferred_input(self: *Self) void {
+    if (!self.deferred_client_input or self.server_grab_owner != null) return;
+    self.deferred_client_input = false;
+    for (0..self.client_manager.clients.len) |i| {
+        const client = self.client_manager.clients[i] orelse continue;
+        if (!client.input_deferred) continue;
+        // A resumed client can acquire a new grab. Leave all other deferred
+        // requests pending until that client releases it or disconnects.
+        if (self.server_grab_owner != null) {
+            self.deferred_client_input = true;
+            return;
+        }
+        _ = self.service_client_input(client);
     }
 }
 
@@ -375,7 +452,7 @@ fn add_client(self: *Self, socket: std.posix.socket_t) !*phx.Client {
     errdefer self.resource_id_base_manager.free(resource_id_base);
 
     var new_client_epoll_event = std.os.linux.epoll_event{
-        .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.ET,
+        .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.OUT | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.ET,
         .data = .{ .fd = socket },
     };
     try phx.os.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_ADD, socket, &new_client_epoll_event);
@@ -394,6 +471,7 @@ fn remove_client(self: *Self, client_fd: std.posix.socket_t) bool {
     };
 
     if (self.client_manager.get_client_by_fd(client_fd)) |client| {
+        self.ungrab_server(client);
         self.resource_id_base_manager.free(client.resource_id_base);
         _ = self.client_manager.remove_client(client_fd);
         return true;
@@ -480,7 +558,7 @@ fn handle_client_request(self: *Self, client: *phx.Client) !bool {
     if (request_header.major_opcode >= 1 and request_header.major_opcode <= phx.opcode.core_opcode_max) {
         phx.core.handle_request(&request_context) catch |err| switch (err) {
             error.PropertyTypeMismatch => try request_context.client.write_error(&request_context, .match, 0),
-            error.OutOfMemory, error.WriteFailed, error.ReadFailed => try request_context.client.write_error(&request_context, .alloc, 0),
+            error.OutOfMemory, error.WriteFailed, error.ReadFailed, error.TooManyReplyFds => try request_context.client.write_error(&request_context, .alloc, 0),
             error.EndOfStream,
             error.RequestBadLength,
             error.RequestDataNotAvailableYet,
@@ -541,7 +619,7 @@ pub fn remove_resource(self: *Self, resource_id: x11.ResourceId) void {
 
 // TODO: Consistent names for resource get
 pub fn get_visual_by_id(self: *Self, visual_id: x11.VisualId) ?*const phx.Visual {
-    _ = self;
+    if (self.experimental_extensions and visual_id == screen_argb_visual.id) return &screen_argb_visual;
     if (visual_id == screen_true_color_visual.id) {
         return &screen_true_color_visual;
     } else {
@@ -549,7 +627,12 @@ pub fn get_visual_by_id(self: *Self, visual_id: x11.VisualId) ?*const phx.Visual
     }
 }
 
+pub fn get_region(self: *Self, region_id: phx.Xfixes.RegionId) ?*phx.Xfixes.Region {
+    return self.client_manager.get_resource_of_type(region_id.to_id(), .region);
+}
+
 pub fn get_window(self: *Self, window_id: x11.WindowId) ?*phx.Window {
+    if (self.composite_overlay) |overlay| if (overlay.id == window_id) return overlay;
     return if (self.client_manager.get_resource_of_type(window_id.to_id(), .window)) |window| window.* else null;
 }
 
@@ -558,6 +641,7 @@ pub fn get_pixmap(self: *Self, pixmap_id: x11.PixmapId) ?*phx.Pixmap {
 }
 
 pub fn get_drawable(self: *Self, drawable_id: x11.DrawableId) ?phx.Drawable {
+    if (self.composite_overlay) |overlay| if (@backingInt(overlay.id) == @backingInt(drawable_id)) return phx.Drawable.init_window(overlay);
     const resource = self.client_manager.get_resource(drawable_id.to_id()) orelse return null;
     return switch (resource.*) {
         .window => |window| phx.Drawable.init_window(window),
@@ -567,16 +651,18 @@ pub fn get_drawable(self: *Self, drawable_id: x11.DrawableId) ?phx.Drawable {
 }
 
 pub fn get_glx_drawable(self: *Self, drawable_id: phx.Glx.DrawableId) ?phx.GlxDrawable {
+    if (self.composite_overlay) |overlay| if (@backingInt(overlay.id) == @backingInt(drawable_id)) return phx.GlxDrawable.init_window(overlay);
     const resource = self.client_manager.get_resource(drawable_id.to_id()) orelse return null;
     return switch (resource.*) {
         .window => |window| phx.GlxDrawable.init_window(window),
-        // TODO: add more items here once they are implemented
+        .glx_pixmap => |drawable| drawable,
+        .glx_window => |alias| alias.resolve(self),
         else => null,
     };
 }
 
 pub fn get_fence(self: *Self, fence_id: phx.Sync.FenceId) ?*phx.Fence {
-    return self.client_manager.get_resource_of_type(fence_id.to_id(), .fence);
+    return if (self.client_manager.get_resource_of_type(fence_id.to_id(), .fence)) |slot| slot.* else null;
 }
 
 pub fn get_colormap(self: *Self, colormap_id: x11.ColormapId) ?*phx.Colormap {
@@ -714,21 +800,23 @@ fn handle_messages(self: *Self) void {
             .mouse_move => |*mouse_move| self.handle_mouse_move(mouse_move),
             .mouse_click => |*mouse_click| self.handle_mouse_click(mouse_click),
             .key => |*key| self.handle_key(key),
-            .present_pixmap_finished => |*present_pixmap_finished| {
-                phx.Present.send_complete_notify(
-                    self,
-                    present_pixmap_finished.operation.window_id,
-                    present_pixmap_finished.operation.serial,
-                    present_pixmap_finished.operation.actual_msc,
-                    present_pixmap_finished.operation.actual_ust,
-                );
-                phx.Present.send_complete_notify_for_notifies(
-                    self,
-                    present_pixmap_finished.operation.notifies,
-                    present_pixmap_finished.operation.actual_msc,
-                    present_pixmap_finished.operation.actual_ust,
-                );
-                present_pixmap_finished.operation.unref();
+            .present_msc_finished => |finished| {
+                if (self.get_window(finished.window_id)) |window| {
+                    if (window.generation == finished.window_generation)
+                        phx.Present.send_msc_notify(window, finished.serial, finished.actual_msc, finished.actual_ust);
+                }
+            },
+            .present_pixmap_finished => |*finished| {
+                const op = &finished.operation;
+                if (self.get_window(op.window_id)) |window| {
+                    if (window.generation == op.window_generation) {
+                        phx.Present.send_complete_notify(self, op.window_id, op.serial, op.actual_msc, op.actual_ust, op.copied);
+                        if (op.copied) phx.Damage.report_full(self, phx.Drawable.init_window(window));
+                    }
+                }
+                phx.Present.send_complete_notify_for_notifies(self, op.notifies, op.actual_msc, op.actual_ust, op.copied);
+                phx.Present.retire(self, op);
+                op.unref();
             },
             .put_image_finished => |*put_image_finished| {
                 if (put_image_finished.operation.send_event) {
@@ -746,7 +834,7 @@ fn handle_messages(self: *Self) void {
                 put_image_finished.operation.unref();
             },
             .present_pixmap_canceled => |*present_pixmap_canceled| {
-                // TODO: trigger event (idle only)
+                phx.Present.retire(self, &present_pixmap_canceled.operation);
                 present_pixmap_canceled.operation.unref();
             },
             .put_image_canceled => |*put_image_canceled| {
@@ -796,7 +884,7 @@ fn cleanup_messages_resources(self: *Self) void {
 
 fn cleanup_message_resources(message: *Message, allocator: std.mem.Allocator) void {
     switch (message.*) {
-        .shutdown, .vsync_finished, .mouse_move, .mouse_click, .key => {},
+        .shutdown, .vsync_finished, .mouse_move, .mouse_click, .key, .present_msc_finished => {},
         .present_pixmap_finished => |*present_pixmap_finished| present_pixmap_finished.operation.unref(),
         .put_image_finished => |*put_image_finished| put_image_finished.operation.unref(),
         .present_pixmap_canceled => |*present_pixmap_canceled| present_pixmap_canceled.operation.unref(),
@@ -814,7 +902,204 @@ fn cleanup_message_resources(message: *Message, allocator: std.mem.Allocator) vo
     }
 }
 
+pub const PointerEvent = struct {
+    event: phx.event.Event,
+    pos: @Vector(2, i32),
+};
+
+pub const PointerGrab = struct {
+    client: *phx.Client,
+    window: *phx.Window,
+    mask: phx.core.EventMask,
+    owner_events: bool,
+    automatic: bool = false,
+    synchronous: bool = false,
+    frozen: bool = false,
+    replay: ?PointerEvent = null,
+};
+
+pub const PassivePointerGrab = struct {
+    grab: PointerGrab,
+    button: u8,
+    modifiers: u16,
+};
+
+pub fn pointer_time_valid(self: *Self, time: x11.Timestamp) bool {
+    if (time == .current_time) return true;
+    const now = self.get_timestamp_milliseconds().to_int();
+    if (@as(i32, @bitCast(time.to_int() -% now)) > 0) return false;
+    return self.last_pointer_grab_time == .current_time or
+        @as(i32, @bitCast(time.to_int() -% self.last_pointer_grab_time.to_int())) >= 0;
+}
+
+pub fn start_pointer_grab(self: *Self, grab: PointerGrab, time: x11.Timestamp) void {
+    self.pointer_grab = grab;
+    self.last_pointer_grab_time = if (time == .current_time) self.get_timestamp_milliseconds() else time;
+}
+
+pub fn remove_pointer_client(self: *Self, client: *phx.Client) void {
+    var i = self.passive_pointer_grabs.items.len;
+    while (i != 0) {
+        i -= 1;
+        if (self.passive_pointer_grabs.items[i].grab.client == client) _ = self.passive_pointer_grabs.swapRemove(i);
+    }
+    if (self.pointer_grab) |g| if (g.client == client) {
+        self.pointer_grab = null;
+        self.pointer_pending.clearRetainingCapacity();
+    };
+}
+
+pub fn remove_pointer_window(self: *Self, window: *phx.Window) void {
+    var i = self.passive_pointer_grabs.items.len;
+    while (i != 0) {
+        i -= 1;
+        if (self.passive_pointer_grabs.items[i].grab.window == window) _ = self.passive_pointer_grabs.swapRemove(i);
+    }
+    if (self.pointer_grab) |g| if (g.window == window) {
+        self.pointer_grab = null;
+        self.pointer_pending.clearRetainingCapacity();
+    };
+}
+
+pub fn release_unviewable_pointer_grab(self: *Self) void {
+    if (self.pointer_grab) |g| if (g.window.get_map_state() != .viewable) {
+        self.pointer_grab = null;
+        self.pointer_pending.clearRetainingCapacity();
+    };
+}
+
+pub fn drain_pointer_events(self: *Self) void {
+    while (self.pointer_pending.items.len != 0) {
+        if (self.pointer_grab) |g| if (g.frozen) return;
+        var queued = self.pointer_pending.orderedRemove(0);
+        var rel: @Vector(2, i32) = undefined;
+        const source = phx.Window.get_window_at_position(self.root_window, queued.pos, &rel);
+        self.dispatch_pointer_event(source, &queued.event, queued.pos, true);
+    }
+}
+
+pub fn release_pointer_grab(self: *Self) void {
+    self.pointer_grab = null;
+    self.drain_pointer_events();
+}
+
+pub fn allow_pointer_events(self: *Self, client: *phx.Client, mode: u8, time: x11.Timestamp) void {
+    if (!self.pointer_time_valid(time)) return;
+    const grab = self.pointer_grab orelse return;
+    if (grab.client != client) return;
+    switch (mode) {
+        0 => { // AsyncPointer
+            self.pointer_grab.?.frozen = false;
+            self.pointer_grab.?.synchronous = false;
+            self.pointer_grab.?.replay = null;
+        },
+        1 => { // SyncPointer: thaw until the next delivered button event.
+            self.pointer_grab.?.frozen = false;
+            self.pointer_grab.?.synchronous = true;
+            self.pointer_grab.?.replay = null;
+        },
+        2 => { // ReplayPointer: deliver the triggering press normally.
+            if (!grab.frozen) return;
+            var replay = grab.replay orelse return;
+            self.pointer_grab = null;
+            var rel: @Vector(2, i32) = undefined;
+            const source = phx.Window.get_window_at_position(self.root_window, replay.pos, &rel);
+            self.dispatch_pointer_event(source, &replay.event, replay.pos, false);
+        },
+        else => return,
+    }
+    self.drain_pointer_events();
+}
+
+fn match_passive_pointer_grab(self: *Self, source: *phx.Window, event: *const phx.event.Event) ?PointerGrab {
+    if (event.any.code != .button_press) return null;
+    const button = @backingInt(event.button_press.button);
+    const mods = @as(u16, @bitCast(event.button_press.state)) & 0xff;
+    if (@as(u16, @bitCast(event.button_press.state)) & 0x1f00 != 0) return null;
+    var match: ?PointerGrab = null;
+    var current: ?*phx.Window = source;
+    // Ancestors closest to the root take precedence for passive grabs.
+    while (current) |w| : (current = w.parent) {
+        for (self.passive_pointer_grabs.items) |entry| {
+            if (entry.grab.window == w and (entry.button == 0 or entry.button == button) and
+                (entry.modifiers == 0x8000 or entry.modifiers == mods)) {
+                match = entry.grab;
+                break;
+            }
+        }
+    }
+    return match;
+}
+
+fn dispatch_pointer_event(self: *Self, source: *phx.Window, event: *phx.event.Event, pos: @Vector(2, i32), allow_passive: bool) void {
+    if (self.pointer_grab) |g| {
+        if (g.frozen) {
+            // Bound the queue and coalesce motion, but never discard a release.
+            const items = self.pointer_pending.items;
+            if (event.any.code == .motion_notify and items.len != 0 and items[items.len - 1].event.any.code == .motion_notify) {
+                items[items.len - 1] = .{ .event = event.*, .pos = pos };
+                return;
+            }
+            if (items.len < 1024) {
+                if (self.pointer_pending.append(self.allocator, .{ .event = event.*, .pos = pos })) |_| {
+                    return;
+                } else |_| {}
+            }
+            // Avoid permanently freezing the pointer on resource exhaustion.
+            self.pointer_grab = null;
+            self.drain_pointer_events();
+            if (self.pointer_grab != null) {
+                self.pointer_grab = null;
+                self.pointer_pending.clearRetainingCapacity();
+            }
+        }
+    }
+    if (self.pointer_grab == null and allow_passive) {
+        if (self.match_passive_pointer_grab(source, event)) |grab| self.start_pointer_grab(grab, event.button_press.time);
+    }
+    if (self.pointer_grab) |grab| {
+        const original = event.*;
+        var delivered = false;
+        if (grab.owner_events) delivered = source.dispatch_device_event_filtered(event, pos, grab.client) != null;
+        if (!delivered and phx.Window.core_event_mask_matches_event_code(grab.mask, original.any.code, &original)) {
+            event.* = original;
+            var child: x11.WindowId = .none;
+            var current: ?*phx.Window = source;
+            while (current) |w| : (current = w.parent) {
+                if (w.parent == grab.window) { child = w.id; break; }
+            }
+            const abs = grab.window.get_absolute_position();
+            phx.Window.set_device_event_target(event, grab.window.id, child, @intCast(pos[0] - abs[0]), @intCast(pos[1] - abs[1]));
+            grab.client.write_event(event) catch |err| std.log.err("Pointer grab event delivery: {s}", .{@errorName(err)});
+            delivered = true;
+        }
+        if (grab.automatic and original.any.code == .button_release) {
+            const button = @backingInt(original.button_release.button);
+            var held = @as(u16, @bitCast(original.button_release.state)) & 0x1f00;
+            if (button >= 1 and button <= 5) held &= ~(@as(u16, 1) << @as(u4, @intCast(button + 7)));
+            if (held == 0) {
+                self.pointer_grab = null;
+                return;
+            }
+        }
+        if (delivered and grab.synchronous and (original.any.code == .button_press or original.any.code == .button_release)) {
+            self.pointer_grab.?.frozen = true;
+            if (original.any.code == .button_press) self.pointer_grab.?.replay = .{ .event = original, .pos = pos };
+        }
+        return;
+    }
+    const pressed = event.any.code == .button_press;
+    const time = if (pressed) event.button_press.time else x11.Timestamp.current_time;
+    if (source.dispatch_device_event_filtered(event, pos, null)) |recipient| {
+        if (pressed) self.start_pointer_grab(.{
+            .client = recipient.client, .window = recipient.window, .mask = recipient.mask,
+            .owner_events = recipient.mask.owner_grab_button, .automatic = true,
+        }, time);
+    }
+}
+
 fn handle_mouse_move(self: *Self, mouse_move: *MouseMoveMessage) void {
+    if (mouse_move.host_state) |state| self.current_key_but_mask = state;
     if (mouse_move.real_event) {
         self.cursor_x = mouse_move.x;
         self.cursor_y = mouse_move.y;
@@ -824,7 +1109,7 @@ fn handle_mouse_move(self: *Self, mouse_move: *MouseMoveMessage) void {
     const cursor_pos_root = @Vector(2, i32){ mouse_move.x, mouse_move.y };
     var cursor_pos_relative_to_window = @Vector(2, i32){ 0, 0 };
     // XXX: Optimize this. Maybe we dont want to do this on every mouse move. Also update cursor window when a window moves
-    var cursor_window = phx.Window.get_window_at_position(self.root_window, cursor_pos_root, &cursor_pos_relative_to_window);
+    const cursor_window = phx.Window.get_window_at_position(self.root_window, cursor_pos_root, &cursor_pos_relative_to_window);
 
     if (self.current_cursor_window != cursor_window) {
         phx.Window.dispatch_crossing(self.current_cursor_window, cursor_window, current_server_time, cursor_pos_root, self.current_key_but_mask, self.root_window.id);
@@ -855,10 +1140,11 @@ fn handle_mouse_move(self: *Self, mouse_move: *MouseMoveMessage) void {
             .same_screen = true,
         },
     };
-    cursor_window.dispatch_device_event(&motion_notify_event, cursor_pos_root);
+    self.dispatch_pointer_event(cursor_window, &motion_notify_event, cursor_pos_root, true);
 }
 
 fn handle_mouse_click(self: *Self, mouse_click: *MouseClickMessage) void {
+    if (mouse_click.host_state) |state| self.current_key_but_mask = state;
     if (mouse_click.real_event) {
         self.cursor_x = mouse_click.x;
         self.cursor_y = mouse_click.y;
@@ -867,7 +1153,7 @@ fn handle_mouse_click(self: *Self, mouse_click: *MouseClickMessage) void {
     const current_server_time = self.get_timestamp_milliseconds();
     const cursor_pos_root = @Vector(2, i32){ mouse_click.x, mouse_click.y };
     var cursor_pos_relative_to_window = @Vector(2, i32){ 0, 0 };
-    var cursor_window = phx.Window.get_window_at_position(self.root_window, cursor_pos_root, &cursor_pos_relative_to_window);
+    const cursor_window = phx.Window.get_window_at_position(self.root_window, cursor_pos_root, &cursor_pos_relative_to_window);
 
     if (self.current_cursor_window != cursor_window) {
         phx.Window.dispatch_crossing(self.current_cursor_window, cursor_window, current_server_time, cursor_pos_root, self.current_key_but_mask, self.root_window.id);
@@ -931,16 +1217,18 @@ fn handle_mouse_click(self: *Self, mouse_click: *MouseClickMessage) void {
     switch (mouse_click.state) {
         .press => {
             var button_press_event = phx.event.Event{ .button_press = button_event };
-            cursor_window.dispatch_device_event(&button_press_event, cursor_pos_root);
+            self.dispatch_pointer_event(cursor_window, &button_press_event, cursor_pos_root, true);
         },
         .release => {
             var button_release_event = phx.event.Event{ .button_release = std.mem.bytesToValue(phx.event.ButtonReleaseEvent, std.mem.asBytes(&button_event)) };
-            cursor_window.dispatch_device_event(&button_release_event, cursor_pos_root);
+            self.dispatch_pointer_event(cursor_window, &button_release_event, cursor_pos_root, true);
         },
     }
 }
 
 fn handle_key(self: *Self, key: *KeyMessage) void {
+    if (key.host_state) |state| self.current_key_but_mask = state;
+    const state_before = self.current_key_but_mask;
     const current_server_time = self.get_timestamp_milliseconds();
     const cursor_pos_root = @Vector(2, i32){ key.x, key.y };
     //var cursor_pos_relative_to_window = @Vector(2, i32){ 0, 0 };
@@ -995,7 +1283,7 @@ fn handle_key(self: *Self, key: *KeyMessage) void {
         .root_y = @intCast(cursor_pos_root[1]),
         .event_x = @intCast(cursor_pos_relative_to_window[0]),
         .event_y = @intCast(cursor_pos_relative_to_window[1]),
-        .state = self.current_key_but_mask,
+        .state = state_before,
         .same_screen = true,
     };
 
@@ -1069,6 +1357,7 @@ pub const Message = union(enum) {
     mouse_click: MouseClickMessage,
     key: KeyMessage,
     present_pixmap_finished: PresentPixmapFinishedMessage,
+    present_msc_finished: phx.Graphics.PresentMscOperation,
     put_image_finished: PutImageFinishedMessage,
     present_pixmap_canceled: PresentPixmapCanceledMessage,
     put_image_canceled: PutImageCanceledMessage,
@@ -1089,12 +1378,14 @@ pub const VsyncFinishedMessage = struct {
 };
 
 pub const MouseMoveMessage = struct {
+    host_state: ?phx.event.KeyButMask = null,
     x: i32,
     y: i32,
     real_event: bool,
 };
 
 pub const MouseClickMessage = struct {
+    host_state: ?phx.event.KeyButMask = null,
     x: i32,
     y: i32,
     button: phx.event.Button,
@@ -1103,6 +1394,7 @@ pub const MouseClickMessage = struct {
 };
 
 pub const KeyMessage = struct {
+    host_state: ?phx.event.KeyButMask = null,
     x: i32,
     y: i32,
     keycode: x11.KeyCode,

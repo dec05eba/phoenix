@@ -20,15 +20,17 @@ pub const xshmfence = extern struct {
     }
 
     pub fn destroy(self: *xshmfence) void {
-        std.posix.munmap(@ptrCast(@alignCast(self)));
+        const bytes: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(self));
+        std.posix.munmap(bytes[0..@sizeOf(xshmfence)]);
     }
 
     pub fn trigger(self: *xshmfence) bool {
-        if (@cmpxchgStrong(i32, &self.v, 0, 1, .seq_cst, .seq_cst) == null) {
-            @atomicStore(i32, &self.v, 1, .seq_cst);
-            return std.os.linux.futex_3arg(&self.v, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32)) >= 0;
+        // libxshmfence uses -1 to indicate sleeping futex waiters.
+        const previous = @atomicRmw(i32, &self.v, .Xchg, 1, .seq_cst);
+        if (previous == -1) {
+            _ = std.os.linux.futex_3arg(&self.v, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32));
         }
-        return false;
+        return previous != 1;
     }
 
     // pub fn await(self: *xshmfence) bool {
@@ -57,7 +59,7 @@ test "xshmfence trigger" {
     defer phx.os.close(fd);
     try phx.os.ftruncate(fd, @sizeOf(xshmfence));
 
-    var fence = try xshmfence.create_from_fd(fd);
+    const fence = try xshmfence.create_from_fd(fd);
     defer fence.destroy();
 
     try std.testing.expectEqual(false, fence.query());
@@ -68,4 +70,8 @@ test "xshmfence trigger" {
     fence.reset();
     //try std.testing.expectEqual(true, fence.@"await"());
     try std.testing.expectEqual(false, fence.query());
+    @atomicStore(i32, &fence.v, -1, .seq_cst);
+    try std.testing.expect(fence.trigger());
+    try std.testing.expect(fence.query());
+    try std.testing.expect(!fence.trigger());
 }

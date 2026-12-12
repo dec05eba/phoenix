@@ -13,7 +13,9 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
 
     return switch (minor_opcode) {
         .use_extension => use_extension(request_context),
+        .select_events => select_events(request_context),
         .get_state => get_state(request_context),
+        .get_controls => get_controls(request_context),
         .get_map => get_map(request_context),
         .get_names => get_names(request_context),
         .per_client_flags => per_client_flags(request_context),
@@ -27,7 +29,7 @@ fn use_extension(request_context: *phx.RequestContext) !void {
 
     const server_version = phx.Version{ .major = 1, .minor = 0 };
     const client_version = phx.Version{ .major = req.request.major_version, .minor = req.request.minor_version };
-    request_context.client.xkb_initialized = true;
+    request_context.client.xkb_initialized = client_version.to_int() <= server_version.to_int();
 
     var rep = Reply.UseExtension{
         .sequence_number = request_context.sequence_number,
@@ -36,6 +38,15 @@ fn use_extension(request_context: *phx.RequestContext) !void {
         .minor_version = @intCast(server_version.minor),
     };
     try request_context.client.write_reply(&rep);
+}
+
+// Accept event selection in the experimental static-keymap path. Dynamic
+// map/state notifications are not generated yet; no host subscriptions are set.
+fn select_events(ctx: *phx.RequestContext) !void {
+    if (!ctx.client.xkb_initialized) return ctx.client.write_error(ctx, .access, 0);
+    const length = ctx.header.get_length_in_bytes();
+    if (length < 16) return ctx.client.write_error(ctx, .length, 0);
+    ctx.client.skip_read_bytes(length);
 }
 
 fn get_state(request_context: *phx.RequestContext) !void {
@@ -60,6 +71,19 @@ fn get_state(request_context: *phx.RequestContext) !void {
     try request_context.client.write_reply(&reply);
 }
 
+fn get_controls(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GetControls, ctx.allocator);
+    defer req.deinit();
+    if (!ctx.client.xkb_initialized) return ctx.client.write_error(ctx, .access, 0);
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const reply = ctx.server.display.get_keyboard_controls(&req.request, &arena) catch |err| {
+        std.log.err("XkbGetControls: {s}", .{@errorName(err)});
+        return ctx.client.write_error(ctx, .implementation, 0);
+    };
+    try ctx.client.write_raw_reply_bytes(reply, ctx.sequence_number);
+}
+
 fn get_map(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.GetMap, request_context.allocator);
     defer req.deinit();
@@ -72,14 +96,12 @@ fn get_map(request_context: *phx.RequestContext) !void {
     var arena = std.heap.ArenaAllocator.init(request_context.allocator);
     defer arena.deinit();
 
-    var reply = request_context.server.display.get_keyboard_map(&req.request, &arena) catch |err| {
+    const reply = request_context.server.display.get_keyboard_map(&req.request, &arena) catch |err| {
         std.log.err("XkbGetMap: error: {s}", .{@errorName(err)});
         std.log.err("XkbGetMap: TODO: Use the correct error message", .{});
         return request_context.client.write_error(request_context, .implementation, 0);
     };
-    reply.sequence_number = request_context.sequence_number;
-
-    try request_context.client.write_reply(&reply);
+    try request_context.client.write_raw_reply_bytes(reply, request_context.sequence_number);
 }
 
 fn get_names(request_context: *phx.RequestContext) !void {
@@ -94,7 +116,11 @@ fn get_names(request_context: *phx.RequestContext) !void {
     var arena = std.heap.ArenaAllocator.init(request_context.allocator);
     defer arena.deinit();
 
-    var reply = request_context.server.display.get_keyboard_names(&req.request, &arena) catch |err| {
+    // Key names and aliases are literal four-byte strings. Other name
+    // components contain host Atom IDs and need namespace translation first.
+    var params = req.request;
+    params.which = @bitCast(@as(u32, @bitCast(params.which)) & 0x600);
+    var reply = request_context.server.display.get_keyboard_names(&params, &arena) catch |err| {
         std.log.err("XkbGetNames: error: {s}", .{@errorName(err)});
         std.log.err("XkbGetNames: TODO: Use the correct error message", .{});
         return request_context.client.write_error(request_context, .implementation, 0);
@@ -108,21 +134,25 @@ fn per_client_flags(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.PerClientFlags, request_context.allocator);
     defer req.deinit();
 
-    std.log.err("TODO: Implement XkbPerClientFlags", .{});
-
     if (!request_context.client.xkb_initialized) {
         std.log.err("Received XkbPerClientFlags, but the client hasn't called UseExtension, returning access error", .{});
         return request_context.client.write_error(request_context, .access, 0);
     }
 
-    // Returning dummy data for now
+    // No per-client XKB behavior is implemented yet. Return an honest
+    // supported mask so toolkits can use their core-event fallback.
+    var arena = std.heap.ArenaAllocator.init(request_context.allocator);
+    defer arena.deinit();
+    const controls = request_context.server.display.get_keyboard_controls(&.{
+        .length = 2, .device_spec = req.request.device_spec, .pad1 = 0,
+    }, &arena) catch return request_context.client.write_error(request_context, .implementation, 0);
     var rep = Reply.PerClientFlags{
-        .device_id = 1,
+        .device_id = controls[1],
         .sequence_number = request_context.sequence_number,
-        .supported = req.request.value,
-        .value = req.request.value,
-        .auto_ctrls = req.request.auto_ctrls,
-        .auto_ctrl_values = req.request.auto_ctrls_values,
+        .supported = @bitCast(@as(u32, 0)),
+        .value = @bitCast(@as(u32, 0)),
+        .auto_ctrls = @bitCast(@as(u32, 0)),
+        .auto_ctrl_values = @bitCast(@as(u32, 0)),
     };
     try request_context.client.write_reply(&rep);
 }
@@ -182,7 +212,9 @@ fn get_device_info(request_context: *phx.RequestContext) !void {
 
 const MinorOpcode = enum(x11.Card8) {
     use_extension = 0,
+    select_events = 1,
     get_state = 4,
+    get_controls = 6,
     get_map = 8,
     get_names = 17,
     per_client_flags = 21,
@@ -741,6 +773,14 @@ pub const Request = struct {
     pub const GetState = struct {
         major_opcode: phx.opcode.Major = .xkb,
         minor_opcode: MinorOpcode = .get_state,
+        length: x11.Card16,
+        device_spec: DeviceSpec,
+        pad1: x11.Card16,
+    };
+
+    pub const GetControls = struct {
+        major_opcode: phx.opcode.Major = .xkb,
+        minor_opcode: MinorOpcode = .get_controls,
         length: x11.Card16,
         device_spec: DeviceSpec,
         pad1: x11.Card16,

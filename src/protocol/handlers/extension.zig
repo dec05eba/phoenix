@@ -16,6 +16,9 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .render => phx.Render.handle_request(request_context),
         .randr => phx.Randr.handle_request(request_context),
         .generic_event_extension => phx.GenericEvent.handle_request(request_context),
+        .damage => if (request_context.server.experimental_extensions) phx.Damage.handle_request(request_context) else request_context.client.write_error(request_context, .request, 0),
+        .shape => if (request_context.server.experimental_extensions) phx.Shape.handle_request(request_context) else request_context.client.write_error(request_context, .request, 0),
+        .composite => if (request_context.server.experimental_extensions) phx.Composite.handle_request(request_context) else request_context.client.write_error(request_context, .request, 0),
         .mit_shm => phx.MitShm.handle_request(request_context),
         else => unreachable,
     };

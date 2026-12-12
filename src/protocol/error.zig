@@ -25,6 +25,10 @@ pub const ErrorType = enum(x11.Card8) {
 
     glx_context = glx_first_error + 0,
     glx_drawable = glx_first_error + 2,
+    glx_pixmap = glx_first_error + 3,
+    glx_fbconfig = glx_first_error + 9,
+    glx_window = glx_first_error + 12,
+    glx_profile = glx_first_error + 13,
 
     randr_output = randr_first_error + 0,
     randr_crtc = randr_first_error + 1,
@@ -38,14 +42,19 @@ pub const ErrorType = enum(x11.Card8) {
     render_pict_op = render_first_error + 2,
     render_glyph_set = render_first_error + 3,
     render_glyph = render_first_error + 4,
+
+    xfixes_region = xfixes_first_error,
+    damage = damage_first_error,
 };
 
 // The X11 protocol doesn't define the value for these, the X11 server does and returns them in core.QueryExtension
 pub const sync_first_error: x11.Card8 = 20;
-pub const glx_first_error: x11.Card8 = 30;
+pub const glx_first_error: x11.Card8 = 80; // reserve 80..93, disjoint from RandR
 pub const randr_first_error: x11.Card8 = 40;
 pub const mit_shm_first_error: x11.Card8 = 50;
 pub const render_first_error: x11.Card8 = 60;
+pub const damage_first_error: x11.Card8 = 71;
+pub const xfixes_first_error: x11.Card8 = 70;
 
 pub const Error = extern struct {
     type: x11.Card8 = 0, // 0 = error

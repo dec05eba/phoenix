@@ -31,6 +31,7 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .create_cursor => create_cursor(request_context),
         .create_anim_cursor => create_anim_cursor(request_context),
         .set_picture_filter => set_picture_filter(request_context),
+        .query_filters => query_filters(request_context),
         .set_picture_transform => set_picture_transform(request_context),
         .create_solid_fill => create_solid_fill(request_context),
         .create_linear_gradient => create_linear_gradient(request_context),
@@ -169,7 +170,7 @@ fn query_pict_formats(request_context: *phx.RequestContext) !void {
 
     var depth_visuals32 = [_]PictVisual{
         .{
-            .visual = screen_visual.id,
+            .visual = if (request_context.server.experimental_extensions) phx.Server.screen_argb_visual_id else screen_visual.id,
             .format = .argb32,
         },
     };
@@ -1162,6 +1163,25 @@ fn set_picture_transform(request_context: *phx.RequestContext) !void {
     picture.transform = req.request.transform;
 }
 
+fn query_filters(ctx: *phx.RequestContext) !void {
+    const Query = struct { major_opcode: u8, minor_opcode: u8, length: u16, drawable: x11.DrawableId };
+    var req = try ctx.client.read_request(Query, ctx.allocator);
+    defer req.deinit();
+    _ = ctx.server.get_drawable(req.request.drawable) orelse return ctx.client.write_error(ctx, .drawable, @backingInt(req.request.drawable));
+    const names = "\x07nearest\x08bilinear\x00\x00\x00";
+    var rep = struct {
+        type: phx.reply.ReplyType = .reply,
+        pad: u8 = 0,
+        sequence_number: u16,
+        length: u32 = 0,
+        num_aliases: u32 = 0,
+        num_filters: u32 = 2,
+        pad2: [16]u8 = @splat(0),
+        filters: [20]u8 = names[0..20].*,
+    }{ .sequence_number = ctx.sequence_number };
+    try ctx.client.write_reply(&rep);
+}
+
 fn set_picture_filter(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.SetPictureFilter, request_context.allocator);
     defer req.deinit();
@@ -1203,6 +1223,7 @@ const MinorOpcode = enum(x11.Card8) {
     fill_rectangles = 26,
     create_cursor = 27,
     set_picture_transform = 28,
+    query_filters = 29,
     set_picture_filter = 30,
     create_anim_cursor = 31,
     create_solid_fill = 33,

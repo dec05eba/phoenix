@@ -16,6 +16,7 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .change_window_attributes => change_window_attributes(request_context),
         .get_window_attributes => get_window_attributes(request_context),
         .destroy_window => destroy_window(request_context),
+        .change_save_set => change_save_set(request_context),
         .reparent_window => reparent_window(request_context),
         .map_window => map_window(request_context),
         .map_subwindows => map_subwindows(request_context),
@@ -63,10 +64,13 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .poly_fill_rectangle => poly_fill_rectangle(request_context),
         .put_image => put_image(request_context),
         .create_colormap => create_colormap(request_context),
+        .lookup_color => lookup_color(request_context),
         .alloc_color => alloc_color(request_context),
+        .free_colors => free_colors(request_context),
         .create_cursor => create_cursor(request_context),
         .create_glyph_cursor => create_glyph_cursor(request_context),
         .free_cursor => free_cursor(request_context),
+        .query_best_size => query_best_size(request_context),
         .query_extension => query_extension(request_context),
         .list_extensions => list_extensions(request_context),
         .get_keyboard_mapping => get_keyboard_mapping(request_context),
@@ -104,6 +108,7 @@ fn create_window(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.parent));
     };
 
+    if (parent_window.composite_overlay and !phx.Composite.client_has_overlay(request_context.server, request_context.client)) return request_context.client.write_error(request_context, .access, @backingInt(parent_window.id));
     const class = switch (req.request.class) {
         .copy_from_parent => parent_window.attributes.class,
         else => req.request.class,
@@ -505,6 +510,7 @@ fn destroy_window(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
     };
 
+    if (window.composite_overlay) return;
     if (window.id == request_context.server.root_window.id) {
         std.log.err("Client tried to destroy root window in DestroyWindow request, ignoring...", .{});
         return;
@@ -514,19 +520,28 @@ fn destroy_window(request_context: *phx.RequestContext) !void {
     window.destroy();
 }
 
-// TODO: Implement properly
+fn change_save_set(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.ChangeSaveSet, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.mode > 1) return ctx.client.write_error(ctx, .value, r.mode);
+    const window = ctx.server.get_window(r.window) orelse return ctx.client.write_error(ctx, .window, @backingInt(r.window));
+    if (window.parent == null or window.composite_overlay or ctx.client.is_owner_of_resource(window.id.to_id()))
+        return ctx.client.write_error(ctx, .match, @backingInt(r.window));
+    try ctx.client.change_save_set(window, r.mode == 0);
+}
+
 fn map_window(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.MapWindow, request_context.allocator);
     defer req.deinit();
-
-    std.log.warn("TODO: Implement MapWindow properly", .{});
 
     var window = request_context.server.get_window(req.request.window) orelse {
         std.log.err("Received invalid window {d} in MapWindow request", .{req.request.window});
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
     };
 
-    window.map(request_context.client);
+    if (window.composite_overlay) return;
+    try window.map(request_context.client);
 }
 
 fn map_subwindows(request_context: *phx.RequestContext) !void {
@@ -539,7 +554,7 @@ fn map_subwindows(request_context: *phx.RequestContext) !void {
     };
 
     for (window.children.items) |child| {
-        if (!child.attributes.mapped) child.map(request_context.client);
+        if (!child.composite_overlay and !child.attributes.mapped) try child.map(request_context.client);
     }
 }
 
@@ -552,7 +567,8 @@ fn unmap_window(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
     };
 
-    window.unmap(false);
+    if (window.composite_overlay) return;
+    try window.unmap(false);
 }
 
 fn unmap_subwindows(request_context: *phx.RequestContext) !void {
@@ -565,7 +581,7 @@ fn unmap_subwindows(request_context: *phx.RequestContext) !void {
     };
 
     for (window.children.items) |child| {
-        if (child.attributes.mapped) child.unmap(false);
+        if (!child.composite_overlay and child.attributes.mapped) try child.unmap(false);
     }
 }
 
@@ -578,6 +594,7 @@ fn reparent_window(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
     };
 
+    if (window.composite_overlay) return;
     if (window == request_context.server.root_window) {
         std.log.err("ReparentWindow: cannot reparent the root window", .{});
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
@@ -588,6 +605,7 @@ fn reparent_window(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.parent));
     };
 
+    if (new_parent.composite_overlay and !phx.Composite.client_has_overlay(request_context.server, request_context.client)) return request_context.client.write_error(request_context, .access, @backingInt(new_parent.id));
     window.reparent(new_parent, req.request.x, req.request.y) catch |err| switch (err) {
         error.InvalidParent => return request_context.client.write_error(request_context, .match, @backingInt(req.request.parent)),
         error.OutOfMemory => return error.OutOfMemory,
@@ -598,20 +616,30 @@ fn configure_window(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.ConfigureWindow, request_context.allocator);
     defer req.deinit();
 
-    std.log.err("TODO: Implement ConfigureWindow properly", .{});
-
     var window = request_context.server.get_window(req.request.window) orelse {
         std.log.err("Received invalid window {d} in ConfigureWindow request", .{req.request.window});
         return request_context.client.write_error(request_context, .window, @backingInt(req.request.window));
     };
 
+    if (window.composite_overlay) return;
     var modified: bool = false;
     var size_modified: bool = false;
 
-    // TODO: Check other attributes as well
-    // TODO: Use sibling and stack-mode
+    const mode = req.request.get_value(u8, "stack_mode");
+    if (mode) |m| { if (m > 4) return request_context.client.write_error(request_context, .value, m); }
+    var sibling: ?*phx.Window = null;
+    if (req.request.get_value(u32, "sibling")) |id| {
+        sibling = request_context.server.get_window(@fromBackingInt(id)) orelse return request_context.client.write_error(request_context, .window, id);
+        if (mode == null or sibling.? == window or sibling.?.parent != window.parent)
+            return request_context.client.write_error(request_context, .match, id);
+    }
     var new_window_attributes = window.attributes;
 
+    if (req.request.get_value(u16, "border_width")) |bw| {
+        if (window.attributes.class == .input_only) return request_context.client.write_error(request_context, .match, bw);
+        modified = bw != new_window_attributes.border_width;
+        new_window_attributes.border_width = bw;
+    }
     if (req.request.get_value(i16, "x")) |x| {
         if (x != window.attributes.geometry.x) {
             new_window_attributes.geometry.x = x;
@@ -627,6 +655,7 @@ fn configure_window(request_context: *phx.RequestContext) !void {
     }
 
     if (req.request.get_value(x11.Card16, "width")) |width| {
+        if (width == 0) return request_context.client.write_error(request_context, .value, width);
         if (width != window.attributes.geometry.width) {
             new_window_attributes.geometry.width = width;
             modified = true;
@@ -635,6 +664,7 @@ fn configure_window(request_context: *phx.RequestContext) !void {
     }
 
     if (req.request.get_value(x11.Card16, "height")) |height| {
+        if (height == 0) return request_context.client.write_error(request_context, .value, height);
         if (height != window.attributes.geometry.height) {
             new_window_attributes.geometry.height = height;
             modified = true;
@@ -647,10 +677,10 @@ fn configure_window(request_context: *phx.RequestContext) !void {
             if (substruct_redirect_listener.client != request_context.client) {
                 var configure_request_event = phx.event.Event{
                     .configure_request = .{
-                        .stack_mode = .above, // TODO: Use correct value, right now we dont care
+                        .stack_mode = @fromBackingInt(mode orelse 0),
                         .parent_window = substruct_redirect_listener.window.id,
                         .window = window.id,
-                        .sibling = .none, // XXX: Right now we dont care. Will we ever care?
+                        .sibling = if (sibling) |sib| sib.id else .none,
                         .x = @intCast(new_window_attributes.geometry.x),
                         .y = @intCast(new_window_attributes.geometry.y),
                         .width = @intCast(new_window_attributes.geometry.width),
@@ -697,9 +727,19 @@ fn configure_window(request_context: *phx.RequestContext) !void {
         }
     }
 
+    // A ResizeRedirect listener may have rejected the requested size. Compare
+    // the final geometry before notifying Present clients about buffer changes.
+    const old_geometry = window.attributes.geometry;
+    const new_geometry = new_window_attributes.geometry;
+    size_modified = old_geometry.width != new_geometry.width or old_geometry.height != new_geometry.height;
+    const geometry_modified = size_modified or old_geometry.x != new_geometry.x or old_geometry.y != new_geometry.y;
+    if (modified) try request_context.server.display.configure_window(window, new_window_attributes.geometry);
+    window.attributes = new_window_attributes;
+    if (mode) |m| modified = (try window.restack(sibling, m)) or modified;
     if (modified) {
-        window.attributes = new_window_attributes;
-        request_context.server.display.configure_window(window, window.attributes.geometry);
+        if (window.attributes.class != .input_only) {
+            if (size_modified) phx.Damage.report_full(request_context.server, phx.Drawable.init_window(window)) else if (window.attributes.mapped) phx.Damage.report_ancestors(window);
+        }
 
         var configure_notify_event = phx.event.Event{
             .configure_notify = .{
@@ -710,11 +750,13 @@ fn configure_window(request_context: *phx.RequestContext) !void {
                 .width = @intCast(window.attributes.geometry.width),
                 .height = @intCast(window.attributes.geometry.height),
                 .border_width = window.attributes.border_width,
-                .above_sibling = @fromBackingInt(none), // TODO:
+                .above_sibling = window.sibling_below(),
                 .override_redirect = window.attributes.override_redirect,
             },
         };
         window.write_core_event_to_event_listeners(&configure_notify_event);
+        if (geometry_modified and window.attributes.class != .input_only)
+            phx.Present.send_configure_notify(window);
     }
 }
 
@@ -1110,17 +1152,13 @@ fn send_event(request_context: *phx.RequestContext) !void {
         return;
     }
 
-    const code: x11.Card8 = event_bytes[0] & 0x7F;
-    const core_event: ?phx.event.Event = blk: {
-        const code_enum = std.enums.fromInt(phx.event.EventCode, code) orelse break :blk null;
-        var ev = std.mem.bytesToValue(phx.event.Event, &event_bytes);
-        ev.any.code = code_enum;
-        break :blk ev;
-    };
+    // SendEvent uses the request's selection mask, not the event type's
+    // normal server-generated delivery rules. In particular ClientMessage
+    // has no normal selection mask, but EWMH clients send it to the root
+    // with SubstructureNotify | SubstructureRedirect.
+    var delivered = deliver_send_event_to_window(window, req.request.event_mask, &event_bytes);
 
-    var delivered = deliver_send_event_to_window(window, req.request.event_mask, core_event, &event_bytes);
-
-    if (delivered == 0 and req.request.propagate and core_event != null) {
+    if (delivered == 0 and req.request.propagate) {
         var effective_mask = req.request.event_mask;
         var current = window;
         const focus_window = if (focus_was_destination) get_input_focus_window(request_context.server) else null;
@@ -1135,7 +1173,7 @@ fn send_event(request_context: *phx.RequestContext) !void {
             // an ancestor of the focus window, stop propagating without delivering.
             if (focus_window != null and is_ancestor(parent, focus_window.?)) break;
 
-            delivered = deliver_send_event_to_window(parent, effective_mask, core_event, &event_bytes);
+            delivered = deliver_send_event_to_window(parent, effective_mask, &event_bytes);
             if (delivered > 0) break;
             current = parent;
         }
@@ -1196,16 +1234,12 @@ fn mask_clear_dnp(event_mask: phx.core.EventMask, dnp: phx.core.DeviceEventMask)
 fn deliver_send_event_to_window(
     window: *phx.Window,
     event_mask: phx.core.EventMask,
-    core_event: ?phx.event.Event,
     event_bytes: *const [32]u8,
 ) usize {
-    const event = core_event orelse return 0;
     var delivered: usize = 0;
     for (window.core_event_listeners.items) |*listener| {
         const intersect: u32 = @as(u32, @bitCast(listener.event_mask.sanitize())) & @as(u32, @bitCast(event_mask.sanitize()));
         if (intersect == 0) continue;
-        const intersect_mask: phx.core.EventMask = @bitCast(intersect);
-        if (!phx.Window.core_event_mask_matches_event_code(intersect_mask, event.any.code, &event)) continue;
         listener.client.write_raw_event_bytes(event_bytes) catch |err| {
             std.log.err("SendEvent: failed to write event to client {d}, error: {s}", .{ listener.client.socket, @errorName(err) });
             continue;
@@ -1218,42 +1252,123 @@ fn deliver_send_event_to_window(
 fn grab_server(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.GrabServer, request_context.allocator);
     defer req.deinit();
-    std.log.err("Received GrabServer request from client {d}, ignoring...", .{request_context.client.socket});
+    request_context.server.grab_server(request_context.client);
 }
 
 fn ungrab_server(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.UngrabServer, request_context.allocator);
     defer req.deinit();
-    std.log.err("Received UngrabServer request from client {d}, ignoring...", .{request_context.client.socket});
+    request_context.server.ungrab_server(request_context.client);
 }
 
-// TODO: Implement these
-fn grab_pointer(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.GrabPointer, request_context.allocator);
-    defer req.deinit();
-
-    var rep = Reply.GrabPointer{ .sequence_number = request_context.sequence_number };
-    try request_context.client.write_reply(&rep);
+// Only pointer event routing is implemented here; custom cursor appearance,
+// non-root confinement and synchronous keyboard grabs remain separate work.
+fn pointer_mask(raw: u16) EventMask {
+    return @bitCast(@as(u32, raw));
 }
 
-fn ungrab_pointer(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.UngrabPointer, request_context.allocator);
-    defer req.deinit();
+fn validate_pointer_grab(ctx: *phx.RequestContext, raw_mask: u16, pointer_mode: u8, keyboard_mode: u8, confine: x11.WindowId, cursor: u32) !bool {
+    if (raw_mask & ~@as(u16, 0x3ffc) != 0 or pointer_mode > 1 or keyboard_mode > 1) {
+        try ctx.client.write_error(ctx, .value, raw_mask);
+        return false;
+    }
+    if (confine != .none and ctx.server.get_window(confine) == null) {
+        try ctx.client.write_error(ctx, .window, @backingInt(confine));
+        return false;
+    }
+    if (cursor != 0 and ctx.server.get_cursor(@fromBackingInt(cursor)) == null) {
+        try ctx.client.write_error(ctx, .cursor, cursor);
+        return false;
+    }
+    if (keyboard_mode == 0 or (confine != .none and confine != ctx.server.root_window.id)) {
+        try ctx.client.write_error(ctx, .implementation, 0);
+        return false;
+    }
+    return true;
 }
 
-fn grab_button(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.GrabButton, request_context.allocator);
+fn grab_pointer(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GrabPointer, ctx.allocator);
     defer req.deinit();
+    const r = req.request;
+    const window = ctx.server.get_window(r.grab_window) orelse return ctx.client.write_error(ctx, .window, @backingInt(r.grab_window));
+    if (!try validate_pointer_grab(ctx, r.event_mask, r.pointer_mode, r.keyboard_mode, r.confine_to, r.cursor)) return;
+    var rep = Reply.GrabPointer{ .sequence_number = ctx.sequence_number };
+    if (!ctx.server.pointer_time_valid(r.time)) {
+        rep.status = 2; // GrabInvalidTime
+    } else if (window.get_map_state() != .viewable) {
+        rep.status = 3; // GrabNotViewable
+    } else if (ctx.server.pointer_grab != null and ctx.server.pointer_grab.?.client != ctx.client) {
+        rep.status = 1; // AlreadyGrabbed
+    } else {
+        ctx.server.start_pointer_grab(.{
+            .client = ctx.client, .window = window, .mask = pointer_mask(r.event_mask),
+            .owner_events = r.owner_events, .synchronous = r.pointer_mode == 0,
+            .frozen = r.pointer_mode == 0,
+        }, r.time);
+    }
+    try ctx.client.write_reply(&rep);
+    if (rep.status == 0) ctx.server.drain_pointer_events();
 }
 
-fn ungrab_button(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.UngrabButton, request_context.allocator);
+fn ungrab_pointer(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.UngrabPointer, ctx.allocator);
     defer req.deinit();
+    if (ctx.server.pointer_grab) |g| {
+        if (g.client == ctx.client and ctx.server.pointer_time_valid(req.request.time)) ctx.server.release_pointer_grab();
+    }
 }
 
-fn change_active_pointer_grab(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.ChangeActivePointerGrab, request_context.allocator);
+fn grab_button(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GrabButton, ctx.allocator);
     defer req.deinit();
+    const r = req.request;
+    const window = ctx.server.get_window(r.grab_window) orelse return ctx.client.write_error(ctx, .window, @backingInt(r.grab_window));
+    if (r.modifiers > 0xff and r.modifiers != 0x8000) return ctx.client.write_error(ctx, .value, r.modifiers);
+    if (!try validate_pointer_grab(ctx, r.event_mask, r.pointer_mode, r.keyboard_mode, r.confine_to, r.cursor)) return;
+    const entry = phx.Server.PassivePointerGrab{
+        .grab = .{ .client = ctx.client, .window = window, .mask = pointer_mask(r.event_mask),
+            .owner_events = r.owner_events, .automatic = true, .synchronous = r.pointer_mode == 0 },
+        .button = r.button, .modifiers = r.modifiers,
+    };
+    for (ctx.server.passive_pointer_grabs.items) |*old| {
+        if (old.grab.window != window) continue;
+        const overlap = (old.button == 0 or r.button == 0 or old.button == r.button) and
+            (old.modifiers == 0x8000 or r.modifiers == 0x8000 or old.modifiers == r.modifiers);
+        if (overlap and old.grab.client != ctx.client) return ctx.client.write_error(ctx, .access, 0);
+        if (old.button == r.button and old.modifiers == r.modifiers) {
+            old.* = entry;
+            return;
+        }
+    }
+    try ctx.server.passive_pointer_grabs.append(ctx.server.allocator, entry);
+}
+
+fn ungrab_button(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.UngrabButton, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    const window = ctx.server.get_window(r.grab_window) orelse return ctx.client.write_error(ctx, .window, @backingInt(r.grab_window));
+    if (r.modifiers > 0xff and r.modifiers != 0x8000) return ctx.client.write_error(ctx, .value, r.modifiers);
+    var i = ctx.server.passive_pointer_grabs.items.len;
+    while (i != 0) {
+        i -= 1;
+        const old = ctx.server.passive_pointer_grabs.items[i];
+        if (old.grab.client == ctx.client and old.grab.window == window and
+            (r.button == 0 or old.button == r.button) and
+            (r.modifiers == 0x8000 or old.modifiers == r.modifiers)) _ = ctx.server.passive_pointer_grabs.swapRemove(i);
+    }
+}
+
+fn change_active_pointer_grab(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.ChangeActivePointerGrab, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.event_mask & ~@as(u16, 0x3ffc) != 0) return ctx.client.write_error(ctx, .value, r.event_mask);
+    if (r.cursor != 0 and ctx.server.get_cursor(@fromBackingInt(r.cursor)) == null) return ctx.client.write_error(ctx, .cursor, r.cursor);
+    if (ctx.server.pointer_grab) |g| {
+        if (g.client == ctx.client and ctx.server.pointer_time_valid(r.time)) ctx.server.pointer_grab.?.mask = pointer_mask(r.event_mask);
+    }
 }
 
 fn grab_keyboard(request_context: *phx.RequestContext) !void {
@@ -1282,6 +1397,10 @@ fn ungrab_key(request_context: *phx.RequestContext) !void {
 fn allow_events(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.AllowEvents, request_context.allocator);
     defer req.deinit();
+    if (req.request.mode > 7) return request_context.client.write_error(request_context, .value, req.request.mode);
+    // AsyncBoth/SyncBoth also control the pointer (keyboard freeze not implemented).
+    const mode: u8 = switch (req.request.mode) { 6 => 0, 7 => 1, else => req.request.mode };
+    request_context.server.allow_pointer_events(request_context.client, mode, req.request.time);
 }
 
 fn query_keymap(request_context: *phx.RequestContext) !void {
@@ -1343,18 +1462,16 @@ fn translate_coordinates(request_context: *phx.RequestContext) !void {
     const dst_y: i32 = abs_y - dst_abs[1];
 
     var child_id: x11.WindowId = .none;
-    var i: isize = @intCast(dst_window.children.items.len);
-    while (i > 0) {
-        i -= 1;
-        const child = dst_window.children.items[@intCast(i)];
-        if (!child.attributes.mapped) continue;
-        const child_x = child.attributes.geometry.x;
-        const child_y = child.attributes.geometry.y;
-        const child_w: i32 = @intCast(child.attributes.geometry.width);
-        const child_h: i32 = @intCast(child.attributes.geometry.height);
-        if (dst_x >= child_x and dst_y >= child_y and dst_x < child_x + child_w and dst_y < child_y + child_h) {
-            child_id = child.id;
-            break;
+    outer: for ([_]bool{ true, false }) |overlay_pass| {
+        var i = dst_window.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            const child = dst_window.children.items[i];
+            if (child.composite_overlay != overlay_pass or !child.attributes.mapped) continue;
+            if (child.accepts_input(.{ dst_x - child.attributes.geometry.x, dst_y - child.attributes.geometry.y })) {
+                child_id = child.id;
+                break :outer;
+            }
         }
     }
 
@@ -1472,10 +1589,10 @@ fn create_pixmap(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .value, req.request.depth);
     }
 
-    const drawable = request_context.server.get_drawable(req.request.drawable) orelse {
+    if (request_context.server.get_drawable(req.request.drawable) == null) {
         std.log.err("Received invalid drawable {d} in CreatePixmap request", .{req.request.drawable});
         return request_context.client.write_error(request_context, .drawable, @backingInt(req.request.drawable));
-    };
+    }
 
     const import_dmabuf = phx.Graphics.DmabufImport{
         .fd = undefined,
@@ -1485,7 +1602,7 @@ fn create_pixmap(request_context: *phx.RequestContext) !void {
         .width = req.request.width,
         .height = req.request.height,
         .depth = req.request.depth,
-        .bpp = drawable.get_bpp(),
+        .bpp = @intCast(bits_per_pixel_for_depth(req.request.depth)),
         .num_items = 0,
     };
 
@@ -1509,6 +1626,7 @@ fn free_pixmap(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .pixmap, @backingInt(req.request.pixmap));
     };
 
+    phx.Damage.detach(request_context.server, @fromBackingInt(@backingInt(pixmap.id)));
     pixmap.unref();
     request_context.server.remove_resource(req.request.pixmap.to_id());
 }
@@ -1595,6 +1713,26 @@ fn create_glyph_cursor(request_context: *phx.RequestContext) !void {
     try request_context.client.add_cursor(cursor);
 }
 
+fn lookup_color(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.LookupColor, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    _ = ctx.server.get_colormap(r.cmap) orelse return ctx.client.write_error(ctx, .colormap, @backingInt(r.cmap));
+    const colors = [_]struct { []const u8, [3]u16 }{
+        .{ "black", .{ 0, 0, 0 } },        .{ "white", .{ 65535, 65535, 65535 } },
+        .{ "red", .{ 65535, 0, 0 } },      .{ "green", .{ 0, 65535, 0 } },
+        .{ "blue", .{ 0, 0, 65535 } },     .{ "yellow", .{ 65535, 65535, 0 } },
+        .{ "cyan", .{ 0, 65535, 65535 } }, .{ "magenta", .{ 65535, 0, 65535 } },
+    };
+    for (colors) |entry| {
+        if (std.ascii.eqlIgnoreCase(r.name.items, entry[0])) {
+            var rep = Reply.LookupColor{ .sequence_number = ctx.sequence_number, .exact = entry[1], .screen = entry[1] };
+            return ctx.client.write_reply(&rep);
+        }
+    }
+    return ctx.client.write_error(ctx, .name, 0);
+}
+
 fn alloc_color(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.AllocColor, request_context.allocator);
     defer req.deinit();
@@ -1628,6 +1766,14 @@ fn alloc_color(request_context: *phx.RequestContext) !void {
         .pixel = pixel,
     };
     try request_context.client.write_reply(&rep);
+}
+
+// TrueColor has immutable, predefined pixels; there are no allocated
+// writable cells to release. Still validate the request and colormap.
+fn free_colors(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.FreeColors, ctx.allocator);
+    defer req.deinit();
+    _ = ctx.server.get_colormap(req.request.cmap) orelse return ctx.client.write_error(ctx, .colormap, @backingInt(req.request.cmap));
 }
 
 fn copy_area(request_context: *phx.RequestContext) !void {
@@ -1820,6 +1966,23 @@ fn bits_per_pixel_for_depth(depth: u8) u32 {
     };
 }
 
+fn repack_bitmap(allocator: std.mem.Allocator, data: []const u8, width: u16, height: u16, left_pad: u8) ![]u8 {
+    const source_stride = ((@as(usize, width) + left_pad + 31) / 32) * 4;
+    const dest_stride = ((@as(usize, width) + 31) / 32) * 4;
+    const result = try allocator.alloc(u8, dest_stride * @as(usize, height));
+    @memset(result, 0);
+    for (0..height) |row| {
+        for (0..width) |col| {
+            const src_bit = col + @as(usize, left_pad);
+            const src_shift: u3 = @intCast(src_bit % 8);
+            const dst_shift: u3 = @intCast(col % 8);
+            const bit = (data[row * source_stride + src_bit / 8] >> src_shift) & 1;
+            result[row * dest_stride + col / 8] |= bit << dst_shift;
+        }
+    }
+    return result;
+}
+
 fn put_image(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.PutImage, request_context.allocator);
     defer req.deinit();
@@ -1847,8 +2010,10 @@ fn put_image(request_context: *phx.RequestContext) !void {
                 std.log.err("PutImage: XYPixmap depth {d} does not match drawable depth {d}", .{ req.request.depth, drawable.get_depth() });
                 return request_context.client.write_error(request_context, .match, 0);
             }
-            std.log.err("PutImage: XYPixmap not implemented", .{});
-            return request_context.client.write_error(request_context, .implementation, 0);
+            if (req.request.depth != 1) {
+                std.log.err("PutImage: multi-plane XYPixmap not implemented (depth {d})", .{req.request.depth});
+                return request_context.client.write_error(request_context, .implementation, 0);
+            }
         },
     }
 
@@ -1865,7 +2030,9 @@ fn put_image(request_context: *phx.RequestContext) !void {
     };
 
     const scanline_pad: u32 = 32;
-    const row_bits = @as(u32, req.request.width) * bits_per_pixel;
+    if (req.request.left_pad >= 32 or (req.request.format == .z_pixmap and req.request.left_pad != 0))
+        return request_context.client.write_error(request_context, .value, req.request.left_pad);
+    const row_bits = @as(u32, req.request.width) * bits_per_pixel + req.request.left_pad;
     const row_bytes = ((row_bits + scanline_pad - 1) / scanline_pad) * (scanline_pad / 8);
     const expected_data_len: usize = @as(usize, row_bytes) * @as(usize, req.request.height) * planes;
 
@@ -1878,7 +2045,12 @@ fn put_image(request_context: *phx.RequestContext) !void {
     if (image_data.len == 0)
         return;
 
-    const owned = try request_context.allocator.dupe(u8, image_data);
+    // The upload backend expects rows with no initial left pad. Repack
+    // one-bit planes before queuing so even non-byte-aligned pads work.
+    const owned = if (req.request.format != .z_pixmap and req.request.left_pad != 0)
+        try repack_bitmap(request_context.allocator, image_data, req.request.width, req.request.height, req.request.left_pad)
+    else
+        try request_context.allocator.dupe(u8, image_data);
     var owned_used = false;
     defer if (!owned_used) request_context.allocator.free(owned);
 
@@ -2011,6 +2183,29 @@ fn create_colormap(request_context: *phx.RequestContext) !void {
     try request_context.client.add_colormap(colormap);
 }
 
+fn query_best_size(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.QueryBestSize, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.class > 2) return ctx.client.write_error(ctx, .value, r.class);
+    _ = ctx.server.get_drawable(r.drawable) orelse
+        return ctx.client.write_error(ctx, .drawable, @backingInt(r.drawable));
+    const screen = ctx.server.root_window.attributes.geometry;
+    var rep = Reply.QueryBestSize{
+        .sequence_number = ctx.sequence_number,
+        .width = if (r.class == 0) @intCast(@min(r.width, screen.width)) else r.width,
+        .height = if (r.class == 0) @intCast(@min(r.height, screen.height)) else r.height,
+    };
+    try ctx.client.write_reply(&rep);
+}
+
+fn available_extensions(ctx: *phx.RequestContext) []const Extension {
+    // DRI3 is the first entry and requires a DRM device.
+    const start: usize = if (ctx.server.display.get_drm_card_fd() < 0) 1 else 0;
+    const end = supported_extensions.len - @as(usize, if (ctx.server.experimental_extensions) 0 else 4);
+    return supported_extensions[start..end];
+}
+
 fn query_extension(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.QueryExtension, request_context.allocator);
     defer req.deinit();
@@ -2023,7 +2218,7 @@ fn query_extension(request_context: *phx.RequestContext) !void {
         .first_error = 0,
     };
 
-    for (&supported_extensions) |*extension| {
+    for (available_extensions(request_context)) |*extension| {
         if (std.mem.eql(u8, req.request.name.items, extension.name)) {
             rep.present = true;
             rep.major_opcode = extension.major_opcode;
@@ -2034,7 +2229,7 @@ fn query_extension(request_context: *phx.RequestContext) !void {
     }
 
     if (!rep.present)
-        std.log.err("QueryExtension: unsupported extension: {s}", .{req.request.name.items});
+        std.log.debug("QueryExtension: unsupported extension: {s}", .{req.request.name.items});
 
     try request_context.client.write_reply(&rep);
 }
@@ -2044,7 +2239,8 @@ fn list_extensions(request_context: *phx.RequestContext) !void {
     defer req.deinit();
 
     var extension_names: [supported_extensions.len]String8WithLength = undefined;
-    for (&supported_extensions, 0..) |*extension, i| {
+    const available = available_extensions(request_context);
+    for (available, 0..) |*extension, i| {
         extension_names[i] = .{
             .data = .{ .items = @constCast(extension.name) },
         };
@@ -2052,100 +2248,36 @@ fn list_extensions(request_context: *phx.RequestContext) !void {
 
     var rep = Reply.ListExtensions{
         .sequence_number = request_context.sequence_number,
-        .extension_names = .{ .items = &extension_names },
+        .extension_names = .{ .items = extension_names[0..available.len] },
     };
     try request_context.client.write_reply(&rep);
 }
 
-fn get_keyboard_mapping(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.GetKeyboardMapping, request_context.allocator);
+fn get_keyboard_mapping(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GetKeyboardMapping, ctx.allocator);
     defer req.deinit();
-
-    std.log.err("TODO: Implement GetKeyboardMapping properly for different keyboard layouts", .{});
-
-    const first_keycode = req.request.first_keycode.to_int();
-    const min_keycode = request_context.server.input.get_min_keycode();
-    const max_keycode = request_context.server.input.get_max_keycode();
-
-    if (first_keycode < min_keycode.to_int()) {
-        std.log.err(
-            "Received GetKeyboardMapping with invalid first_keycode, expected to be >= {d}, actual value: {d}",
-            .{ min_keycode, first_keycode },
-        );
-        return request_context.client.write_error(request_context, .value, first_keycode);
-    }
-
-    const range_end = @as(i32, first_keycode) + @as(i32, req.request.count) - 1;
-    if (range_end > max_keycode.to_int()) {
-        std.log.err(
-            "Received GetKeyboardMapping with invalid first_keycode + count - 1, expected to be in the <= {d}, actual value: {d} (first_keycode: {d}, count: {d})",
-            .{ max_keycode, range_end, first_keycode, req.request.count },
-        );
-        return request_context.client.write_error(request_context, .value, req.request.count);
-    }
-
-    var rep = Reply.GetKeyboardMapping{
-        .keysyms_per_keycode = request_context.server.input.get_keysyms_per_keycode(),
-        .sequence_number = request_context.sequence_number,
-        .keysyms = .{ .items = @constCast(request_context.server.input.get_keyboard_mapping(first_keycode, req.request.count)) },
+    const first: u8 = @backingInt(req.request.first_keycode);
+    const count = req.request.count;
+    const range = ctx.server.display.get_keycode_range();
+    if (first < range[0] or first > range[1]) return ctx.client.write_error(ctx, .value, first);
+    if (count == 0 or @as(u16, first) + @as(u16, count) - 1 > range[1]) return ctx.client.write_error(ctx, .value, count);
+    const reply = ctx.server.display.get_core_keyboard_mapping(first, count, ctx.allocator) catch |err| {
+        std.log.err("GetKeyboardMapping: {s}", .{@errorName(err)});
+        return ctx.client.write_error(ctx, .implementation, 0);
     };
-    try request_context.client.write_reply(&rep);
+    defer ctx.allocator.free(reply);
+    try ctx.client.write_raw_reply_bytes(reply, ctx.sequence_number);
 }
 
-fn get_modifier_mapping(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.GetModifierMapping, request_context.allocator);
+fn get_modifier_mapping(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GetModifierMapping, ctx.allocator);
     defer req.deinit();
-
-    std.log.err("TODO: Implement GetModifierMapping properly for different keyboard layouts", .{});
-
-    var keycodes = [3 * 8]x11.KeyCode{
-        // Shift
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Shift_L),
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Shift_R),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Lock
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Caps_Lock),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Control
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Control_L),
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Control_R),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Mod1
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Alt_L),
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Alt_R),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Mod2
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Num_Lock),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Mod3, unassigned
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Mod4
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Meta_L),
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_Meta_R),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-
-        // Mod5
-        request_context.server.input.x11_modifier_keysym_to_x11_keycode(phx.KeySyms.XKB_KEY_ISO_Level3_Shift),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
-        @fromBackingInt(phx.KeySyms.XKB_KEY_NoSymbol),
+    const reply = ctx.server.display.get_core_modifier_mapping(ctx.allocator) catch |err| {
+        std.log.err("GetModifierMapping: {s}", .{@errorName(err)});
+        return ctx.client.write_error(ctx, .implementation, 0);
     };
-
-    var rep = Reply.GetModifierMapping{
-        .keycodes_per_modifier = 3,
-        .sequence_number = request_context.sequence_number,
-        .keycodes = .{ .items = &keycodes },
-    };
-    try request_context.client.write_reply(&rep);
+    defer ctx.allocator.free(reply);
+    try ctx.client.write_raw_reply_bytes(reply, ctx.sequence_number);
 }
 
 fn depth_is_supported(class: x11.Class, depth: u8) bool {
@@ -2160,19 +2292,17 @@ fn depth_is_supported(class: x11.Class, depth: u8) bool {
 }
 
 fn get_child_window_at_position(window: *const phx.Window, pos: @Vector(2, i32), offset_x: *i32, offset_y: *i32) ?*const phx.Window {
-    if (window.children.items.len == 0)
-        return null;
-
-    const window_abs_pos = window.get_absolute_position();
-
-    var i: isize = @intCast(window.children.items.len - 1);
-    while (i >= 0) : (i -= 1) {
-        const child_window = window.children.items[@intCast(i)];
-        const sub_geometry = child_window.attributes.geometry.get_sub_geometry(window.attributes.geometry);
-        if (sub_geometry.contains_point(pos)) {
-            offset_x.* = (window_abs_pos[0] + child_window.attributes.geometry.x) - pos[0];
-            offset_y.* = (window_abs_pos[1] + child_window.attributes.geometry.y) - pos[1];
-            return child_window;
+    const relative = pos - window.get_absolute_position();
+    offset_x.* = relative[0];
+    offset_y.* = relative[1];
+    if (!window.accepts_input(relative)) return null;
+    for ([_]bool{ true, false }) |overlay_pass| {
+        var i = window.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            const child = window.children.items[i];
+            if (child.composite_overlay != overlay_pass or !child.attributes.mapped) continue;
+            if (child.accepts_input(pos - child.get_absolute_position())) return child;
         }
     }
 
@@ -2280,11 +2410,14 @@ const CreateGCValueMask = packed struct(x11.Card32) {
 };
 
 fn get_window_children_ids(window: *const phx.Window, allocator: std.mem.Allocator) ![]x11.WindowId {
-    var children = try allocator.alloc(x11.WindowId, window.children.items.len);
-    errdefer allocator.free(children);
-
-    for (window.children.items, 0..) |child_window, i| {
-        children[i] = child_window.id;
+    var count: usize = 0;
+    for (window.children.items) |child| if (!child.composite_overlay) { count += 1; };
+    const children = try allocator.alloc(x11.WindowId, count);
+    var i: usize = 0;
+    for (window.children.items) |child| {
+        if (child.composite_overlay) continue;
+        children[i] = child.id;
+        i += 1;
     }
 
     return children;
@@ -2489,7 +2622,7 @@ const supported_extensions = [_]Extension{
         .name = "XFIXES",
         .major_opcode = @backingInt(phx.opcode.Major.xfixes),
         .first_event = phx.event.xfixes_first_event,
-        .first_error = 0,
+        .first_error = phx.err.xfixes_first_error,
     },
     .{
         .name = "Present",
@@ -2509,12 +2642,6 @@ const supported_extensions = [_]Extension{
         .first_event = phx.event.glx_first_event,
         .first_error = phx.err.glx_first_error,
     },
-    // .{
-    //     .name = "XKEYBOARD",
-    //     .major_opcode = @backingInt(phx.opcode.Major.xkb),
-    //     .first_event = 0,
-    //     .first_error = 0,
-    // },
     .{
         .name = "RENDER",
         .major_opcode = @backingInt(phx.opcode.Major.render),
@@ -2545,6 +2672,16 @@ const supported_extensions = [_]Extension{
         .first_event = phx.event.mit_shm_first_event,
         .first_error = phx.err.mit_shm_first_error,
     },
+    // These four must remain last: only explicit experimental mode exposes them.
+    .{ .name = "XKEYBOARD", .major_opcode = @backingInt(phx.opcode.Major.xkb), .first_event = 112, .first_error = 72 },
+    .{
+        .name = "DAMAGE",
+        .major_opcode = @backingInt(phx.opcode.Major.damage),
+        .first_event = phx.event.damage_first_event,
+        .first_error = phx.err.damage_first_error,
+    },
+    .{ .name = "Composite", .major_opcode = @backingInt(phx.opcode.Major.composite), .first_event = 0, .first_error = 0 },
+    .{ .name = "SHAPE", .major_opcode = @backingInt(phx.opcode.Major.shape), .first_event = phx.event.shape_first_event, .first_error = 0 },
 };
 
 // There has to be a better way to do this. Just let me cast integer types directly zig goddamnit!
@@ -2613,6 +2750,13 @@ pub const Request = struct {
         window: x11.WindowId,
     };
 
+    pub const ChangeSaveSet = struct {
+        opcode: phx.opcode.Major = .change_save_set,
+        mode: x11.Card8,
+        length: x11.Card16,
+        window: x11.WindowId,
+    };
+
     pub const MapWindow = struct {
         opcode: phx.opcode.Major = .map_window,
         pad1: x11.Card8,
@@ -2668,6 +2812,15 @@ pub const Request = struct {
                 return null;
             }
         }
+    };
+
+    pub const QueryBestSize = struct {
+        opcode: phx.opcode.Major = .query_best_size,
+        class: u8,
+        length: u16,
+        drawable: x11.DrawableId,
+        width: u16,
+        height: u16,
     };
 
     pub const GetGeometry = struct {
@@ -3122,6 +3275,15 @@ pub const Request = struct {
         pad2: x11.Card16 = 0,
     };
 
+    pub const FreeColors = struct {
+        opcode: phx.opcode.Major = .free_colors,
+        pad1: x11.Card8 = 0,
+        length: x11.Card16,
+        cmap: x11.ColormapId,
+        plane_mask: x11.Card32,
+        pixels: x11.ListOf(x11.Card32, .{ .length_field = "length", .length_field_type = .request_remainder }),
+    };
+
     pub const CreateColormap = struct {
         opcode: phx.opcode.Major = .create_colormap,
         alloc: enum(x11.Card8) {
@@ -3132,6 +3294,17 @@ pub const Request = struct {
         colormap: x11.ColormapId,
         window: x11.WindowId,
         visual_id: x11.VisualId,
+    };
+
+    pub const LookupColor = struct {
+        opcode: phx.opcode.Major = .lookup_color,
+        pad1: x11.Card8,
+        length: x11.Card16,
+        cmap: x11.ColormapId,
+        length_of_name: x11.Card16,
+        pad2: x11.Card16,
+        name: x11.ListOf(x11.Card8, .{ .length_field = "length_of_name" }),
+        pad3: x11.AlignmentPadding = .{},
     };
 
     pub const QueryExtension = struct {
@@ -3187,6 +3360,16 @@ pub const Reply = struct {
         your_event_mask: EventMask,
         do_not_propagate_mask: DeviceEventMask,
         pad1: x11.Card16 = 0,
+    };
+
+    pub const QueryBestSize = struct {
+        reply_type: phx.reply.ReplyType = .reply,
+        pad1: u8 = 0,
+        sequence_number: u16,
+        length: u32 = 0,
+        width: u16,
+        height: u16,
+        pad2: [20]u8 = @splat(0),
     };
 
     pub const GetGeometry = struct {
@@ -3366,6 +3549,16 @@ pub const Reply = struct {
         pad2: [22]x11.Card8 = @splat(0),
         names: x11.ListOf(String8WithLength, .{ .length_field = "num_strs" }),
         pad3: x11.AlignmentPadding = .{},
+    };
+
+    pub const LookupColor = struct {
+        reply_type: phx.reply.ReplyType = .reply,
+        pad1: u8 = 0,
+        sequence_number: u16,
+        length: u32 = 0,
+        exact: [3]u16,
+        screen: [3]u16,
+        pad2: [12]u8 = @splat(0),
     };
 
     pub const QueryExtension = struct {
