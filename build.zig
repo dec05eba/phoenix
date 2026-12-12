@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) !void {
     exe_mod.addImport("c", c_translator.mod);
 
     const config = b.addOptions();
+    config.addOption(bool, "compiz", b.option(bool, "compiz", "Start the nested Compiz session by default") orelse false);
     config.addOption(Backends, "backends", backends);
     exe_mod.addOptions("config", config);
 

@@ -16,7 +16,10 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .query_version => query_version(request_context),
         .open => open(request_context),
         .pixmap_from_buffer => pixmap_from_buffer(request_context),
+        .buffer_from_pixmap => buffer_from_pixmap(request_context, false),
+        .buffers_from_pixmap => buffer_from_pixmap(request_context, true),
         .fence_from_fd => fence_from_fd(request_context),
+        .fd_from_fence => fd_from_fence(request_context),
         .get_supported_modifiers => get_supported_modifiers(request_context),
         .pixmap_from_buffers => pixmap_from_buffers(request_context),
     };
@@ -26,7 +29,7 @@ fn query_version(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.QueryExtension, request_context.allocator);
     defer req.deinit();
 
-    const server_version = phx.Version{ .major = 1, .minor = 4 };
+    const server_version = phx.Version{ .major = 1, .minor = if (request_context.server.experimental_extensions) 2 else 4 };
     const client_version = phx.Version{ .major = req.request.major_version, .minor = req.request.minor_version };
     request_context.client.extension_versions.dri3 = phx.Version.min(server_version, client_version);
 
@@ -74,10 +77,13 @@ fn open(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.Open, request_context.allocator);
     defer req.deinit();
 
-    // TODO: Use the request data (drawable, which should be the root window of the screen)
-    // and provider.
+    if (request_context.server.get_drawable(req.request.drawable) == null)
+        return request_context.client.write_error(request_context, .drawable, @backingInt(req.request.drawable));
+    if (@backingInt(req.request.provider) != 0)
+        return request_context.client.write_error(request_context, .match, 0);
 
     const card_fd = request_context.server.display.get_drm_card_fd();
+    if (card_fd < 0) return request_context.client.write_error(request_context, .access, 0);
 
     const render_path = c.drmGetRenderDeviceNameFromFd(card_fd) orelse return error.FailedToGetCardRenderPath;
     defer std.c.free(render_path);
@@ -87,11 +93,11 @@ fn open(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .access, 0);
     };
     defer {
-        if (render_fd > 0)
+        if (render_fd >= 0)
             phx.os.close(render_fd);
     }
 
-    if (!validate_drm_auth(card_fd, render_fd))
+    if (c.drmGetNodeTypeFromFd(render_fd) != c.DRM_NODE_RENDER and !validate_drm_auth(card_fd, render_fd))
         return request_context.client.write_error(request_context, .access, 0);
 
     var open_reply = Reply.Open{
@@ -103,7 +109,7 @@ fn open(request_context: *phx.RequestContext) !void {
             .close_after_sent = true,
         },
     });
-    render_fd = 0;
+    render_fd = -1;
 }
 
 fn pixmap_from_buffer(request_context: *phx.RequestContext) !void {
@@ -173,7 +179,6 @@ fn fence_from_fd(request_context: *phx.RequestContext) !void {
         return request_context.client.write_error(request_context, .length, 0);
     }
 
-    // TODO: What to do about req.request.initially_triggered ?
 
     const fence_fd = read_fds[0];
     defer request_context.client.discard_read_fds(1);
@@ -184,19 +189,33 @@ fn fence_from_fd(request_context: *phx.RequestContext) !void {
             phx.os.close(fence_fd);
     }
 
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var resolved_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-
-    if (std.fmt.bufPrint(&path_buf, "/proc/self/fd/{d}", .{fence_fd})) |path| {
-        const resolved_path = phx.os.readlink(path, &resolved_path_buf) catch "unknown";
-        std.log.info("fence: {d}: {s}", .{ fence_fd, resolved_path });
-    } else |_| {}
-
-    var fence = try phx.Fence.init_from_fd(req.request.fence, fence_fd);
+    if (req.request.length != 4) return request_context.client.write_error(request_context, .length, 0);
+    if (request_context.server.get_drawable(req.request.drawable) == null)
+        return request_context.client.write_error(request_context, .drawable, @backingInt(req.request.drawable));
+    const id = req.request.fence.to_id();
+    if (!request_context.client.is_owner_of_resource(id) or request_context.client.get_resource(id) != null)
+        return request_context.client.write_error(request_context, .id_choice, id.to_int());
+    const fence = phx.Fence.init_from_fd(req.request.fence, fence_fd, request_context.server.allocator) catch
+        return request_context.client.write_error(request_context, .match, 0);
     close_fds = false;
     errdefer fence.deinit();
-
+    if (req.request.initially_triggered) _ = fence.shm_fence.trigger();
     try request_context.client.add_fence(fence);
+}
+
+fn fd_from_fence(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.FDFromFence, ctx.allocator);
+    defer req.deinit();
+    if (req.request.length != 3) return ctx.client.write_error(ctx, .length, 0);
+    if (ctx.server.get_drawable(req.request.drawable) == null)
+        return ctx.client.write_error(ctx, .drawable, @backingInt(req.request.drawable));
+    const fence = ctx.server.get_fence(req.request.fence) orelse
+        return ctx.client.write_error(ctx, .sync_fence, req.request.fence.to_id().to_int());
+    const fd = c.fcntl(fence.fence_fd, c.F_DUPFD_CLOEXEC, @as(c_int, 0));
+    if (fd < 0) return ctx.client.write_error(ctx, .alloc, 0);
+    errdefer phx.os.close(fd);
+    var rep = Reply.Open{ .sequence_number = ctx.sequence_number };
+    try ctx.client.write_reply_with_fds(&rep, &.{.{ .fd = fd, .close_after_sent = true }});
 }
 
 fn get_supported_modifiers(request_context: *phx.RequestContext) !void {
@@ -296,6 +315,47 @@ fn pixmap_from_buffers(request_context: *phx.RequestContext) !void {
     try request_context.client.add_pixmap(pixmap);
 }
 
+fn buffer_from_pixmap(ctx: *phx.RequestContext, multi: bool) !void {
+    var req = try ctx.client.read_request(Request.BufferFromPixmap, ctx.allocator);
+    defer req.deinit();
+    if (!ctx.server.experimental_extensions) return ctx.client.write_error(ctx, .implementation, 0);
+    if (req.request.length != 2) return ctx.client.write_error(ctx, .length, 0);
+    const pixmap = ctx.server.get_pixmap(req.request.pixmap) orelse return ctx.client.write_error(ctx, .pixmap, @backingInt(req.request.pixmap));
+    const data = pixmap.dmabuf_data;
+    if (data.width == 0 or data.height == 0 or data.width > 65535 or data.height > 65535)
+        return ctx.client.write_error(ctx, .match, 0);
+    var exported = ctx.server.display.export_pixmap(pixmap) catch return ctx.client.write_error(ctx, .match, 0);
+    defer exported.deinit();
+    var fds: [4]phx.message.ReplyFd = undefined;
+    for (exported.fds[0..exported.count], 0..) |fd, i| fds[i] = .{ .fd = fd, .close_after_sent = true };
+    if (multi) {
+        var rep = Reply.BuffersFromPixmap{
+            .sequence_number = ctx.sequence_number, .nfd = @intCast(exported.count),
+            .width = @intCast(data.width), .height = @intCast(data.height),
+            .modifier = exported.modifier, .depth = data.depth, .bpp = data.bpp,
+            .strides = .{ .items = exported.strides[0..exported.count] },
+            .offsets = .{ .items = exported.offsets[0..exported.count] },
+        };
+        try ctx.client.write_reply_with_fds(&rep, fds[0..exported.count]);
+    } else {
+        // Legacy DRI3 cannot describe offsets, modifiers, or multiple planes.
+        if (exported.count != 1 or exported.offsets[0] != 0 or exported.modifier != 0 or exported.strides[0] > 65535) {
+            std.log.err("DRI3 legacy export cannot describe pixmap 0x{x}: planes={d}, offset={d}, modifier=0x{x}, stride={d}", .{ @backingInt(req.request.pixmap), exported.count, exported.offsets[0], exported.modifier, exported.strides[0] });
+            return ctx.client.write_error(ctx, .match, 0);
+        }
+        const size = @mulWithOverflow(exported.strides[0], data.height);
+        if (size[1] != 0) return ctx.client.write_error(ctx, .match, 0);
+        var rep = Reply.BufferFromPixmap{
+            .sequence_number = ctx.sequence_number, .size = size[0],
+            .width = @intCast(data.width), .height = @intCast(data.height),
+            .stride = @intCast(exported.strides[0]), .depth = data.depth, .bpp = data.bpp,
+        };
+        try ctx.client.write_reply_with_fds(&rep, fds[0..1]);
+    }
+    // Ownership transferred to Client's outgoing queue.
+    exported.fds = @splat(-1);
+}
+
 fn depth_is_supported(depth: u8) bool {
     return switch (depth) {
         16, 24, 30, 32 => true,
@@ -314,9 +374,12 @@ const MinorOpcode = enum(x11.Card8) {
     query_version = 0,
     open = 1,
     pixmap_from_buffer = 2,
+    buffer_from_pixmap = 3,
     fence_from_fd = 4,
+    fd_from_fence = 5,
     get_supported_modifiers = 6,
     pixmap_from_buffers = 7,
+    buffers_from_pixmap = 8,
 };
 
 pub const ProviderId = enum(x11.Card32) {
@@ -356,6 +419,13 @@ pub const Request = struct {
         // buffer: Fd,
     };
 
+    pub const BufferFromPixmap = struct {
+        major_opcode: phx.opcode.Major = .dri3,
+        minor_opcode: MinorOpcode,
+        length: x11.Card16,
+        pixmap: x11.PixmapId,
+    };
+
     pub const FenceFromFd = struct {
         major_opcode: phx.opcode.Major = .dri3,
         minor_opcode: MinorOpcode = .fence_from_fd,
@@ -367,6 +437,14 @@ pub const Request = struct {
         pad2: x11.Card16,
         // TODO: include this. It shouldn't write the data, but it's needed for documentation/protocol files generation
         // fence_fd: Fd,
+    };
+
+    pub const FDFromFence = struct {
+        major_opcode: phx.opcode.Major = .dri3,
+        minor_opcode: MinorOpcode = .fd_from_fence,
+        length: x11.Card16,
+        drawable: x11.DrawableId,
+        fence: phx.Sync.FenceId,
     };
 
     pub const GetSupportedModifiers = struct {
@@ -426,6 +504,37 @@ const Reply = struct {
         pad1: [24]x11.Card8 = @splat(0),
         // TODO: include this. It shouldn't write the data, but it's needed for documentation/protocol files generation
         // device: Fd,
+    };
+
+    pub const BufferFromPixmap = struct {
+        type: phx.reply.ReplyType = .reply,
+        nfd: x11.Card8 = 1,
+        sequence_number: x11.Card16,
+        length: x11.Card32 = 0,
+        size: x11.Card32,
+        width: x11.Card16,
+        height: x11.Card16,
+        stride: x11.Card16,
+        depth: x11.Card8,
+        bpp: x11.Card8,
+        pad: [12]x11.Card8 = @splat(0),
+    };
+
+    pub const BuffersFromPixmap = struct {
+        type: phx.reply.ReplyType = .reply,
+        nfd: x11.Card8,
+        sequence_number: x11.Card16,
+        length: x11.Card32 = 0,
+        width: x11.Card16,
+        height: x11.Card16,
+        pad1: x11.Card32 = 0,
+        modifier: x11.Card64,
+        depth: x11.Card8,
+        bpp: x11.Card8,
+        pad2: x11.Card16 = 0,
+        pad3: x11.Card32 = 0,
+        strides: x11.ListOf(x11.Card32, .{ .length_field = "nfd" }),
+        offsets: x11.ListOf(x11.Card32, .{ .length_field = "nfd" }),
     };
 
     pub const GetSupportedModifiers = struct {

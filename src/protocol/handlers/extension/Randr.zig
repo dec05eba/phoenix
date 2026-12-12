@@ -14,6 +14,7 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
     return switch (minor_opcode) {
         .query_version => query_version(request_context),
         .select_input => select_input(request_context),
+        .get_screen_info => get_screen_info(request_context),
         .get_screen_resources => get_screen_resources(Request.GetScreenResources, Reply.GetScreenResources, request_context),
         .get_output_info => get_output_info(request_context),
         .list_output_properties => list_output_properties(request_context),
@@ -42,6 +43,28 @@ fn query_version(request_context: *phx.RequestContext) !void {
         .minor_version = request_context.client.extension_versions.randr.minor,
     };
     try request_context.client.write_reply(&rep);
+}
+
+fn get_screen_info(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.GetScreenInfo, ctx.allocator);
+    defer req.deinit();
+    _ = ctx.server.get_window(req.request.window) orelse return ctx.client.write_error(ctx, .window, @backingInt(req.request.window));
+    const screen = ctx.server.screen_resources.create_screen_info();
+    const rates = ctx.client.extension_versions.randr.to_int() >= (phx.Version{ .major = 1, .minor = 1 }).to_int();
+    var rep = Reply.GetScreenInfo{
+        .sequence_number = ctx.sequence_number,
+        .root = ctx.server.root_window.id,
+        .timestamp = ctx.server.screen_resources.screen_changed_timestamp,
+        .config_timestamp = ctx.server.screen_resources.config_changed_timestamp,
+        .rate = if (rates) 60 else 0,
+        .num_rate_entries = if (rates) 2 else 0,
+        .width = @intCast(screen.width),
+        .height = @intCast(screen.height),
+        .width_mm = @intCast(screen.width_mm),
+        .height_mm = @intCast(screen.height_mm),
+        .rates = if (rates) .{ .count = 1, .rate = 60 } else null,
+    };
+    try ctx.client.write_reply(&rep);
 }
 
 fn select_input(request_context: *phx.RequestContext) !void {
@@ -687,6 +710,7 @@ const ModeInfosWithName = struct {
 const MinorOpcode = enum(x11.Card8) {
     query_version = 0,
     select_input = 4,
+    get_screen_info = 5,
     get_screen_resources = 8,
     get_output_info = 9,
     list_output_properties = 10,
@@ -889,6 +913,13 @@ pub const Request = struct {
         pad1: x11.Card16,
     };
 
+    pub const GetScreenInfo = struct {
+        major_opcode: phx.opcode.Major = .randr,
+        minor_opcode: MinorOpcode = .get_screen_info,
+        length: x11.Card16,
+        window: x11.WindowId,
+    };
+
     pub const GetScreenResources = struct {
         major_opcode: phx.opcode.Major = .randr,
         minor_opcode: MinorOpcode = .get_screen_resources,
@@ -988,6 +1019,27 @@ const Reply = struct {
         major_version: x11.Card32,
         minor_version: x11.Card32,
         pad2: [16]x11.Card8 = @splat(0),
+    };
+
+    pub const GetScreenInfo = struct {
+        type: phx.reply.ReplyType = .reply,
+        rotations: u8 = 1,
+        sequence_number: u16,
+        length: u32 = 0,
+        root: x11.WindowId,
+        timestamp: x11.Timestamp,
+        config_timestamp: x11.Timestamp,
+        num_sizes: u16 = 1,
+        size_id: u16 = 0,
+        rotation: u16 = 1,
+        rate: u16,
+        num_rate_entries: u16,
+        pad: u16 = 0,
+        width: u16,
+        height: u16,
+        width_mm: u16,
+        height_mm: u16,
+        rates: ?struct { count: u16, rate: u16 },
     };
 
     pub const GetScreenResources = struct {

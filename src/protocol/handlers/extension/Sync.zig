@@ -19,7 +19,8 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .change_counter => change_counter(request_context),
         .query_counter => query_counter(request_context),
         .destroy_counter => destroy_counter(request_context),
-        .destroy_fence => destroy_fence(request_context),
+        .create_fence => create_fence(request_context),
+        .trigger_fence, .reset_fence, .destroy_fence, .query_fence => fence_request(request_context, minor_opcode),
     };
 }
 
@@ -154,17 +155,45 @@ fn destroy_counter(request_context: *phx.RequestContext) !void {
     std.log.warn("TODO: SyncDestroyCounter: trigger CounterNotify and AlarmNotify when waiting for counter and alarm is implemented (if needed) and unblock clients", .{});
 }
 
-fn destroy_fence(request_context: *phx.RequestContext) !void {
-    var req = try request_context.client.read_request(Request.DestroyFence, request_context.allocator);
+fn create_fence(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.CreateFence, ctx.allocator);
     defer req.deinit();
+    if (req.request.length != 4) return ctx.client.write_error(ctx, .length, 0);
+    if (ctx.server.get_drawable(req.request.drawable) == null)
+        return ctx.client.write_error(ctx, .drawable, @backingInt(req.request.drawable));
+    const id = req.request.fence.to_id();
+    if (!ctx.client.is_owner_of_resource(id) or ctx.client.get_resource(id) != null)
+        return ctx.client.write_error(ctx, .id_choice, id.to_int());
+    const fence = phx.Fence.create(req.request.fence, ctx.server.allocator) catch
+        return ctx.client.write_error(ctx, .alloc, 0);
+    errdefer fence.deinit();
+    if (req.request.initially_triggered) _ = fence.shm_fence.trigger();
+    try ctx.client.add_fence(fence);
+}
 
-    var fence = request_context.server.get_fence(req.request.fence) orelse {
-        std.log.err("Received invalid fence {d} in SyncDestroyFence request", .{req.request.fence});
-        return request_context.client.write_error(request_context, .sync_fence, req.request.fence.to_id().to_int());
-    };
-
-    fence.deinit();
-    request_context.server.remove_resource(req.request.fence.to_id());
+fn fence_request(ctx: *phx.RequestContext, minor: MinorOpcode) !void {
+    var req = try ctx.client.read_request(Request.FenceRequest, ctx.allocator);
+    defer req.deinit();
+    if (req.request.length != 2) return ctx.client.write_error(ctx, .length, 0);
+    const fence = ctx.server.get_fence(req.request.fence) orelse
+        return ctx.client.write_error(ctx, .sync_fence, req.request.fence.to_id().to_int());
+    switch (minor) {
+        .trigger_fence => { _ = fence.shm_fence.trigger(); },
+        .reset_fence => {
+            if (!fence.shm_fence.query()) return ctx.client.write_error(ctx, .match, 0);
+            fence.shm_fence.reset();
+        },
+        .destroy_fence => {
+            // remove_resource only removes the hash entry; deinit exactly once.
+            ctx.server.remove_resource(req.request.fence.to_id());
+            fence.deinit();
+        },
+        .query_fence => {
+            var rep = Reply.QueryFence{ .sequence_number = ctx.sequence_number, .triggered = fence.shm_fence.query() };
+            try ctx.client.write_reply(&rep);
+        },
+        else => unreachable,
+    }
 }
 
 const MinorOpcode = enum(x11.Card8) {
@@ -175,7 +204,11 @@ const MinorOpcode = enum(x11.Card8) {
     change_counter = 4,
     query_counter = 5,
     destroy_counter = 6,
+    create_fence = 14,
+    trigger_fence = 15,
+    reset_fence = 16,
     destroy_fence = 17,
+    query_fence = 18,
 };
 
 pub const CounterId = enum(x11.Card32) {
@@ -298,15 +331,35 @@ pub const Request = struct {
         counter: CounterId,
     };
 
-    pub const DestroyFence = struct {
+    pub const CreateFence = struct {
         major_opcode: phx.opcode.Major = .sync,
-        minor_opcode: MinorOpcode = .destroy_fence,
+        minor_opcode: MinorOpcode = .create_fence,
+        length: x11.Card16,
+        drawable: x11.DrawableId,
+        fence: FenceId,
+        initially_triggered: bool,
+        pad1: x11.Card8,
+        pad2: x11.Card16,
+    };
+
+    pub const FenceRequest = struct {
+        major_opcode: phx.opcode.Major = .sync,
+        minor_opcode: MinorOpcode,
         length: x11.Card16,
         fence: FenceId,
     };
 };
 
 const Reply = struct {
+    pub const QueryFence = struct {
+        type: phx.reply.ReplyType = .reply,
+        pad1: x11.Card8 = 0,
+        sequence_number: x11.Card16,
+        length: x11.Card32 = 0,
+        triggered: bool,
+        pad2: [23]x11.Card8 = @splat(0),
+    };
+
     pub const Initialize = struct {
         type: phx.reply.ReplyType = .reply,
         pad1: x11.Card8 = 0,

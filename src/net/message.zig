@@ -28,9 +28,10 @@ pub fn Request(comptime RequestType: type) type {
 pub const ReplyFd = struct {
     fd: std.posix.fd_t,
     close_after_sent: bool,
+    stream_offset: u64 = 0,
 
     pub fn deinit(self: ReplyFd) void {
-        if (self.close_after_sent and self.fd > 0)
+        if (self.close_after_sent and self.fd >= 0)
             phx.os.close(self.fd);
     }
 };

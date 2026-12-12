@@ -88,22 +88,46 @@ pub fn resize(self: *Self, width: u32, height: u32) void {
     }
 }
 
+pub fn export_pixmap(self: *Self, pixmap: *phx.Pixmap) !phx.Graphics.DmabufExport {
+    return switch (self.impl) { inline else => |item| item.export_pixmap(pixmap) };
+}
+
 pub fn create_window(self: *Self, window: *const phx.Window) !*GraphicsWindow {
     return switch (self.impl) {
         inline else => |item| item.create_window(window),
     };
 }
 
-pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) void {
+pub fn move_in_tree(self: *Self, window: *phx.Window, parent: *phx.Window, next: ?*phx.Window) !void {
+    return switch (self.impl) { inline else => |item| item.move_in_tree(window, parent, next), };
+}
+
+pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) !void {
     return switch (self.impl) {
         inline else => |item| item.configure_window(window, geometry),
     };
+}
+
+pub fn set_window_mapped(self: *Self, window: *phx.Window, mapped: bool) !void {
+    return switch (self.impl) { inline else => |item| item.set_window_mapped(window, mapped) };
+}
+
+pub fn set_visual_shape(self: *Self, window: *phx.Window, shape: ?[]phx.Render.Rectangle) void {
+    switch (self.impl) { inline else => |item| item.set_visual_shape(window, shape) }
+}
+
+pub fn set_manual_redirect(self: *Self, window: *phx.Window, redirected: bool) void {
+    switch (self.impl) { inline else => |item| item.set_manual_redirect(window, redirected) }
 }
 
 pub fn destroy_window(self: *Self, window: *phx.Window) void {
     return switch (self.impl) {
         inline else => |item| item.destroy_window(window),
     };
+}
+
+pub fn name_window_pixmap(self: *Self, window: *phx.Window, pixmap: *phx.Pixmap) !void {
+    return switch (self.impl) { inline else => |item| item.name_window_pixmap(window, pixmap) };
 }
 
 pub fn create_pixmap(self: *Self, pixmap: *phx.Pixmap) !void {
@@ -124,14 +148,24 @@ pub fn present_pixmap(
     window: *const phx.Window,
     serial: phx.x11.Card32,
     target_msc: u64,
+    divisor: u64,
+    remainder: u64,
+    immediate: bool,
+    regions: ?[]const phx.Render.Rectangle,
     x_off: i16,
     y_off: i16,
     notifies: []const PresentNotify,
     notifies_allocator: ?std.mem.Allocator,
+    wait_fence: ?*phx.Fence,
+    idle_fence: ?*phx.Fence,
 ) !void {
     return switch (self.impl) {
-        inline else => |item| item.present_pixmap(pixmap, window, serial, target_msc, x_off, y_off, notifies, notifies_allocator),
+        inline else => |item| item.present_pixmap(pixmap, window, serial, target_msc, divisor, remainder, immediate, regions, x_off, y_off, notifies, notifies_allocator, wait_fence, idle_fence),
     };
+}
+
+pub fn notify_msc(self: *Self, window: *const phx.Window, serial: u32, target: u64, divisor: u64, remainder: u64) !void {
+    return switch (self.impl) { inline else => |item| item.notify_msc(window, serial, target, divisor, remainder) };
 }
 
 pub fn get_supported_modifiers(self: *Self, depth: u8, bpp: u8, modifiers: *[64]u64) ![]const u64 {
@@ -192,6 +226,36 @@ const GraphicsImpl = union(enum) {
     egl: *GraphicsEgl,
 };
 
+pub const DmabufExport = struct {
+    fds: [4]std.posix.fd_t = @splat(-1),
+    strides: [4]u32 = @splat(0),
+    offsets: [4]u32 = @splat(0),
+    modifier: u64 = 0,
+    count: usize = 0,
+
+    pub fn deinit(self: *DmabufExport) void {
+        for (&self.fds) |*fd| {
+            if (fd.* >= 0) phx.os.close(fd.*);
+            fd.* = -1;
+        }
+    }
+};
+
+/// One explicitly linear, single-plane GBM allocation, retained by the texture owner.
+pub const LinearBuffer = struct {
+    fd: std.posix.fd_t,
+    stride: u32,
+
+    pub fn export_fd(self: LinearBuffer) !DmabufExport {
+        const fd = phx.c.fcntl(self.fd, phx.c.F_DUPFD_CLOEXEC, @as(c_int, 0));
+        if (fd < 0) return error.ExportUnavailable;
+        var result: DmabufExport = .{ .count = 1 };
+        result.fds[0] = fd;
+        result.strides[0] = self.stride;
+        return result;
+    }
+};
+
 pub const DmabufImport = struct {
     fd: [4]std.posix.fd_t,
     stride: [4]u32,
@@ -205,10 +269,46 @@ pub const DmabufImport = struct {
     num_items: u32,
 };
 
+/// Shared storage for a window and any Composite named pixmaps. Texture
+/// allocation/access is serialized by the EGL backend mutex. CPU references
+/// may also be released during shutdown, when the EGL context owns cleanup.
+pub const WindowBacking = struct {
+    allocator: std.mem.Allocator,
+    refs: phx.Refcount = .init(),
+    texture_id: u32 = 0,
+    linear_buffer: ?LinearBuffer = null,
+    width: u32,
+    height: u32,
+    background_color: @Vector(4, f32),
+
+    pub fn create(allocator: std.mem.Allocator, width: u32, height: u32, background_color: @Vector(4, f32)) !*WindowBacking {
+        const backing = try allocator.create(WindowBacking);
+        backing.* = .{ .allocator = allocator, .width = width, .height = height, .background_color = background_color };
+        return backing;
+    }
+
+    pub fn ref(self: *WindowBacking) void {
+        self.refs.ref();
+    }
+
+    /// Return the GL name only when the last reference is released.
+    pub fn release(self: *WindowBacking) u32 {
+        if (self.refs.unref() != 0) return 0;
+        const texture = self.texture_id;
+        if (self.linear_buffer) |buffer| phx.os.close(buffer.fd);
+        self.allocator.destroy(self);
+        return texture;
+    }
+};
+
 pub const GraphicsWindow = struct {
     id: x11.WindowId,
     parent_window: ?*GraphicsWindow,
-    texture_id: u32,
+    // Protocol-side generation, and the generation at the current draw-queue position.
+    backing: *WindowBacking,
+    render_backing: *WindowBacking,
+    // Separate live Composite image: never sample from the FBO being written.
+    named_backing: ?*WindowBacking = null,
     x: i32,
     y: i32,
     width: u32,
@@ -217,22 +317,41 @@ pub const GraphicsWindow = struct {
     mapped: bool,
     input_only: bool,
     delete: bool = false,
-    recreate_texture: bool = true,
+    manual_redirect: bool = false,
+    composite_overlay: bool = false,
+    visual_shape: ?[]phx.Render.Rectangle = null,
     children: std.ArrayListUnmanaged(*GraphicsWindow) = .empty,
 };
 
 // TODO: Use phx.Present.PresentPixmap fields, such as x_off
 pub const PresentNotify = struct {
     window: phx.x11.WindowId,
+    generation: u64,
     serial: phx.x11.Card32,
+};
+
+pub const PresentMscOperation = struct {
+    window: *GraphicsWindow,
+    window_id: phx.x11.WindowId,
+    window_generation: u64,
+    serial: u32,
+    target_msc: u64,
+    actual_msc: u64 = 0,
+    actual_ust: u64 = 0,
 };
 
 pub const PresentPixmapOperation = struct {
     pixmap: *phx.Pixmap,
     window: *GraphicsWindow,
     window_id: phx.x11.WindowId,
+    window_generation: u64,
+    wait_fence: ?*phx.Fence,
+    idle_fence: ?*phx.Fence,
+    copied: bool = false,
     serial: phx.x11.Card32,
     target_msc: u64,
+    regions: ?[]const phx.Render.Rectangle,
+    region_allocator: std.mem.Allocator,
     x_off: i16,
     y_off: i16,
     // Actual msc/ust at present time - filled in by the renderer when the
@@ -245,7 +364,10 @@ pub const PresentPixmapOperation = struct {
     notifies_allocator: ?std.mem.Allocator,
 
     pub fn unref(self: *PresentPixmapOperation) void {
+        if (self.wait_fence) |fence| fence.unref();
+        if (self.idle_fence) |fence| fence.unref();
         self.pixmap.unref();
+        if (self.regions) |regions| self.region_allocator.free(regions);
         if (self.notifies_allocator) |allocator| {
             if (self.notifies.len > 0)
                 allocator.free(self.notifies);
@@ -648,8 +770,15 @@ pub const PutImageArguments = struct {
     offset: u32,
 };
 
+pub const BackingSwitch = struct {
+    window: *GraphicsWindow,
+    backing: *WindowBacking,
+};
+
 pub const GraphicsOperation = union(enum) {
+    switch_window_backing: BackingSwitch,
     present_pixmap: PresentPixmapOperation,
+    present_msc: PresentMscOperation,
     put_image: PutImageOperation,
     copy_area: CopyAreaOperation,
     fill_rectangles: FillRectanglesOperation,
@@ -659,7 +788,10 @@ pub const GraphicsOperation = union(enum) {
 
     pub fn unref(self: *GraphicsOperation, allocator: std.mem.Allocator) void {
         switch (self.*) {
+            // Only used for teardown; the GL context owns texture destruction.
+            .switch_window_backing => |op| { _ = op.backing.release(); },
             .present_pixmap => |*op| op.unref(),
+            .present_msc => {},
             .put_image => |*op| op.unref(),
             .copy_area => |*op| op.unref(allocator),
             .fill_rectangles => |*op| op.unref(allocator),
@@ -676,7 +808,9 @@ pub const GraphicsOperation = union(enum) {
             }
         }.f;
         switch (self.*) {
+            .switch_window_backing => |op| return op.window == window,
             .present_pixmap => |op| return op.window == window,
+            .present_msc => |op| return op.window == window,
             .put_image => |op| return matches(op.drawable, window),
             .copy_area => |op| return matches(op.src_drawable, window) or matches(op.dst_drawable, window),
             .fill_rectangles => |op| return matches(op.drawable, window),
@@ -747,3 +881,21 @@ pub const GraphicsDrawable = union(enum) {
 //     egl.clear();
 //     egl.display();
 // }
+
+// Requires the full Phoenix build environment, but no GL context.
+test "named pixmaps retain backing generations" {
+    const a = std.testing.allocator;
+    const old = try WindowBacking.create(a, 64, 48, @splat(0));
+    old.texture_id = 17;
+    old.ref(); // renderer
+    old.ref(); // first named pixmap
+    old.ref(); // second named pixmap
+    const next = try WindowBacking.create(a, 96, 72, @splat(0));
+    try std.testing.expectEqual(@as(u32, 0), old.release()); // protocol resize
+    try std.testing.expectEqual(@as(u32, 0), old.release()); // renderer switch
+    try std.testing.expectEqual(@as(u32, 64), old.width);
+    try std.testing.expectEqual(@as(u32, 96), next.width);
+    try std.testing.expectEqual(@as(u32, 0), old.release());
+    try std.testing.expectEqual(@as(u32, 17), old.release());
+    try std.testing.expectEqual(@as(u32, 0), next.release());
+}

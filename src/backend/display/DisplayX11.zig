@@ -147,16 +147,40 @@ pub fn get_drm_card_fd(self: *Self) std.posix.fd_t {
     return self.graphics.get_dri_card_fd();
 }
 
+pub fn export_pixmap(self: *Self, pixmap: *phx.Pixmap) !phx.Graphics.DmabufExport {
+    return self.graphics.export_pixmap(pixmap);
+}
+
 pub fn create_window(self: *Self, window: *const phx.Window) !*phx.Graphics.GraphicsWindow {
     return self.graphics.create_window(window);
 }
 
-pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) void {
-    self.graphics.configure_window(window, geometry);
+pub fn move_in_tree(self: *Self, window: *phx.Window, parent: *phx.Window, next: ?*phx.Window) !void {
+    return self.graphics.move_in_tree(window, parent, next);
+}
+
+pub fn configure_window(self: *Self, window: *phx.Window, geometry: phx.Geometry) !void {
+    try self.graphics.configure_window(window, geometry);
+}
+
+pub fn set_window_mapped(self: *Self, window: *phx.Window, mapped: bool) !void {
+    return self.graphics.set_window_mapped(window, mapped);
+}
+
+pub fn set_visual_shape(self: *Self, window: *phx.Window, shape: ?[]phx.Render.Rectangle) void {
+    self.graphics.set_visual_shape(window, shape);
+}
+
+pub fn set_manual_redirect(self: *Self, window: *phx.Window, redirected: bool) void {
+    self.graphics.set_manual_redirect(window, redirected);
 }
 
 pub fn destroy_window(self: *Self, window: *phx.Window) void {
     self.graphics.destroy_window(window);
+}
+
+pub fn name_window_pixmap(self: *Self, window: *phx.Window, pixmap: *phx.Pixmap) !void {
+    return self.graphics.name_window_pixmap(window, pixmap);
 }
 
 pub fn create_pixmap(self: *Self, pixmap: *phx.Pixmap) !void {
@@ -173,12 +197,22 @@ pub fn present_pixmap(
     window: *const phx.Window,
     serial: phx.x11.Card32,
     target_msc: u64,
+    divisor: u64,
+    remainder: u64,
+    immediate: bool,
+    regions: ?[]const phx.Render.Rectangle,
     x_off: i16,
     y_off: i16,
     notifies: []const phx.Graphics.PresentNotify,
     notifies_allocator: ?std.mem.Allocator,
+    wait_fence: ?*phx.Fence,
+    idle_fence: ?*phx.Fence,
 ) !void {
-    return self.graphics.present_pixmap(pixmap, window, serial, target_msc, x_off, y_off, notifies, notifies_allocator);
+    return self.graphics.present_pixmap(pixmap, window, serial, target_msc, divisor, remainder, immediate, regions, x_off, y_off, notifies, notifies_allocator, wait_fence, idle_fence);
+}
+
+pub fn notify_msc(self: *Self, window: *const phx.Window, serial: u32, target: u64, divisor: u64, remainder: u64) !void {
+    return self.graphics.notify_msc(window, serial, target, divisor, remainder);
 }
 
 pub fn get_supported_modifiers(self: *Self, window: *phx.Window, depth: u8, bpp: u8, modifiers: *[64]u64) ![]const u64 {
@@ -213,6 +247,37 @@ pub fn composite_glyphs(self: *Self, op: *const phx.Graphics.CompositeGlyphsArgu
 
 pub fn destroy_glyph_set_atlas(self: *Self, glyph_set: *phx.GlyphSet) void {
     self.graphics.destroy_glyph_set_atlas(glyph_set);
+}
+
+pub fn get_keycode_range(self: *Self) [2]u8 {
+    const setup = c.xcb_get_setup(self.connection);
+    return .{ setup.*.min_keycode, setup.*.max_keycode };
+}
+
+// The host X11 backend forwards the host's physical keycodes unchanged.
+// Query its map read-only, so core X11 and XKB see the same keyboard.
+// Neither reply contains host XIDs or atoms; the client writer replaces the
+// sequence number before transmitting it to the nested client.
+pub fn get_core_keyboard_mapping(self: *Self, first: u8, count: u8, allocator: std.mem.Allocator) ![]u8 {
+    const cookie = c.xcb_get_keyboard_mapping(self.connection, first, count);
+    var err: [*c]c.xcb_generic_error_t = null;
+    defer if (err) |e| cstdlib.free(e);
+    const reply: *c.xcb_get_keyboard_mapping_reply_t = c.xcb_get_keyboard_mapping_reply(self.connection, cookie, &err) orelse return error.FailedToGetReply;
+    defer cstdlib.free(reply);
+    if (err != null or reply.keysyms_per_keycode == 0 or reply.length != @as(u32, count) * @as(u32, reply.keysyms_per_keycode)) return error.FailedToGetReply;
+    const bytes: [*]const u8 = @ptrCast(reply);
+    return allocator.dupe(u8, bytes[0 .. 32 + @as(usize, reply.length) * 4]);
+}
+
+pub fn get_core_modifier_mapping(self: *Self, allocator: std.mem.Allocator) ![]u8 {
+    const cookie = c.xcb_get_modifier_mapping(self.connection);
+    var err: [*c]c.xcb_generic_error_t = null;
+    defer if (err) |e| cstdlib.free(e);
+    const reply: *c.xcb_get_modifier_mapping_reply_t = c.xcb_get_modifier_mapping_reply(self.connection, cookie, &err) orelse return error.FailedToGetReply;
+    defer cstdlib.free(reply);
+    if (err != null or reply.length != @as(u32, reply.keycodes_per_modifier) * 2) return error.FailedToGetReply;
+    const bytes: [*]const u8 = @ptrCast(reply);
+    return allocator.dupe(u8, bytes[0 .. 32 + @as(usize, reply.length) * 4]);
 }
 
 pub fn get_keyboard_state(self: *Self, params: *const phx.Xkb.Request.GetState, _: *std.heap.ArenaAllocator) !phx.Xkb.Reply.GetState {
@@ -252,7 +317,20 @@ pub fn get_keyboard_state(self: *Self, params: *const phx.Xkb.Request.GetState, 
     };
 }
 
-pub fn get_keyboard_map(self: *Self, params: *const phx.Xkb.Request.GetMap, arena: *std.heap.ArenaAllocator) !phx.Xkb.Reply.GetMap {
+pub fn get_keyboard_controls(self: *Self, params: *const phx.Xkb.Request.GetControls, arena: *std.heap.ArenaAllocator) ![]u8 {
+    const cookie = c.xcb_xkb_get_controls(self.connection, @backingInt(params.device_spec));
+    var err: [*c]c.xcb_generic_error_t = null;
+    defer if (err) |e| cstdlib.free(e);
+    const reply: *c.xcb_xkb_get_controls_reply_t = c.xcb_xkb_get_controls_reply(self.connection, cookie, &err) orelse return error.FailedToGetReply;
+    defer cstdlib.free(reply);
+    if (err != null or reply.length != 15) return error.FailedToGetReply;
+    // The fixed 92-byte reply has no host resource IDs or atoms. The
+    // host's keyboard device ID follows the existing GetState/GetMap path.
+    const bytes: [*]const u8 = @ptrCast(reply);
+    return arena.allocator().dupe(u8, bytes[0..92]);
+}
+
+pub fn get_keyboard_map(self: *Self, params: *const phx.Xkb.Request.GetMap, arena: *std.heap.ArenaAllocator) ![]u8 {
     const allocator = arena.allocator();
 
     //std.log.err("xkb get map: {any}", .{params.*});
@@ -293,68 +371,11 @@ pub fn get_keyboard_map(self: *Self, params: *const phx.Xkb.Request.GetMap, aren
     defer cstdlib.free(xcb_reply);
     if (err != null) return error.FailedToGetReply;
 
-    var map: c.xcb_xkb_get_map_map_t = undefined;
-    const buffer = c.xcb_xkb_get_map_map(xcb_reply);
-    _ = c.xcb_xkb_get_map_map_unpack(
-        buffer,
-        xcb_reply.nTypes,
-        xcb_reply.nKeySyms,
-        xcb_reply.nKeyActions,
-        xcb_reply.totalActions,
-        xcb_reply.totalKeyBehaviors,
-        xcb_reply.nVModMapKeys,
-        xcb_reply.totalKeyExplicit,
-        xcb_reply.totalModMapKeys,
-        xcb_reply.totalVModMapKeys,
-        xcb_reply.present,
-        &map,
-    );
-
-    const present: phx.Xkb.MapPartMask = @bitCast(xcb_reply.present);
-    const key_types_opt = if (present.key_types and xcb_reply.nTypes > 0) try get_keyboard_map_key_types(&map, xcb_reply.nTypes, allocator) else null;
-    const key_syms_opt = if (present.key_syms and xcb_reply.nKeySyms > 0) try get_keyboard_map_key_sym_map(&map, xcb_reply.nKeySyms, allocator) else null;
-    const key_actions_opt = if (present.key_actions) try get_keyboard_map_key_actions(&map, xcb_reply.nKeyActions, xcb_reply.totalActions, allocator) else null;
-
-    std.log.err("TODO: Implement get_keyboard_map (xkb) properly", .{});
-
-    return .{
-        .device_id = xcb_reply.deviceID,
-        .sequence_number = 0,
-        .min_key_code = @fromBackingInt(xcb_reply.minKeyCode),
-        .max_key_code = @fromBackingInt(xcb_reply.maxKeyCode),
-        .present = present,
-        .first_type = xcb_reply.firstType,
-        .num_types = xcb_reply.nTypes,
-        .total_types = xcb_reply.totalTypes,
-        .first_key_sym = @fromBackingInt(xcb_reply.firstKeySym),
-        .total_syms = xcb_reply.totalSyms,
-        .num_key_syms = xcb_reply.nKeySyms,
-        .first_key_action = @fromBackingInt(xcb_reply.firstKeyAction),
-        .total_actions = xcb_reply.totalActions,
-        .num_key_actions = xcb_reply.nKeyActions,
-        .first_key_behavior = @fromBackingInt(xcb_reply.firstKeyBehavior),
-        .num_key_behaviors = xcb_reply.nKeyBehaviors,
-        .total_key_behaviors = xcb_reply.totalKeyBehaviors,
-        .first_key_explicit = @fromBackingInt(xcb_reply.firstKeyExplicit),
-        .num_key_explicit = xcb_reply.nKeyExplicit,
-        .total_key_explicit = xcb_reply.totalKeyExplicit,
-        .first_mod_map_key = @fromBackingInt(xcb_reply.firstModMapKey),
-        .num_mod_map_keys = xcb_reply.nModMapKeys,
-        .total_mod_map_keys = xcb_reply.totalModMapKeys,
-        .first_virtual_mod_map_key = @fromBackingInt(xcb_reply.firstVModMapKey),
-        .num_virtual_mod_map_keys = xcb_reply.nVModMapKeys,
-        .total_virtual_mod_map_keys = xcb_reply.totalVModMapKeys,
-        .virtual_mods_mask = @bitCast(xcb_reply.virtualMods),
-        .key_types = if (key_types_opt) |key_types| .{ .types_return = .{ .items = key_types } } else null,
-        .key_syms = if (key_syms_opt) |key_syms| .{ .syms_return = .{ .items = key_syms } } else null,
-        .key_actions = if (key_actions_opt) |key_actions| key_actions else null,
-        // TODO: These need to be set since its set in present
-        .key_behaviors = null, // TODO: Set
-        .virtual_mods = null, // TODO: Set
-        .explicit_components = null, // TODO: Set
-        .modmap = null, // TODO: Set
-        .virtual_mod_map = null, // TODO: Set
-    };
+    // XCB's reply is already in host byte order, which is also the only
+    // byte order accepted by Phoenix. Preserve ALL variable-length sections.
+    const size = 32 + @as(usize, xcb_reply.length) * 4;
+    const bytes: [*]const u8 = @ptrCast(xcb_reply);
+    return allocator.dupe(u8, bytes[0..size]);
 }
 
 pub fn get_keyboard_names(self: *Self, params: *const phx.Xkb.Request.GetNames, arena: *std.heap.ArenaAllocator) !phx.Xkb.Reply.GetNames {
@@ -726,6 +747,7 @@ fn update_thread(self: *Self) !void {
                         .mouse_move = .{
                             .x = motion_notify.event_x,
                             .y = motion_notify.event_y,
+                            .host_state = @bitCast(@as(u16, motion_notify.state & 0x1fff)),
                             .real_event = true,
                         },
                     }) catch {
@@ -739,6 +761,7 @@ fn update_thread(self: *Self) !void {
                             .mouse_click = .{
                                 .x = button_press.event_x,
                                 .y = button_press.event_y,
+                                .host_state = @bitCast(@as(u16, button_press.state & 0x1fff)),
                                 .button = button,
                                 .state = if (event_type == c.XCB_BUTTON_PRESS) .press else .release,
                                 .real_event = true,
@@ -754,6 +777,7 @@ fn update_thread(self: *Self) !void {
                         .key = .{
                             .x = key_press.event_x,
                             .y = key_press.event_y,
+                            .host_state = @bitCast(@as(u16, key_press.state & 0x1fff)),
                             .keycode = @fromBackingInt(key_press.detail),
                             .state = if (event_type == c.XCB_KEY_PRESS) .press else .release,
                             .real_event = true,

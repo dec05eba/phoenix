@@ -11,11 +11,17 @@ server: *phx.Server,
 deleting_self: std.atomic.Value(bool),
 
 id: x11.WindowId,
+generation: u64,
 attributes: Attributes,
 properties: x11.PropertyHashMap,
 core_event_listeners: std.ArrayListUnmanaged(CoreEventListener) = .empty,
 extension_event_listeners: std.ArrayListUnmanaged(ExtensionEventListener) = .empty,
 graphics_window: *phx.Graphics.GraphicsWindow, // Reference
+// null = default rectangle; an allocated empty region = no input.
+input_shape: ?[]phx.Render.Rectangle = null,
+bounding_shape: ?[]phx.Render.Rectangle = null,
+clip_shape: ?[]phx.Render.Rectangle = null,
+composite_overlay: bool = false,
 
 pub fn create(
     parent: ?*Self,
@@ -25,7 +31,7 @@ pub fn create(
     allocator: std.mem.Allocator,
 ) !*Self {
     var window = try allocator.create(Self);
-    errdefer window.destroy();
+    errdefer allocator.destroy(window);
 
     window.* = .{
         .allocator = allocator,
@@ -34,34 +40,45 @@ pub fn create(
         .deleting_self = .init(false),
 
         .id = id,
+        .generation = server.next_window_generation,
         .attributes = attributes.*,
         .properties = .empty,
-        .graphics_window = try server.display.create_window(window),
+        .graphics_window = undefined,
     };
 
-    if (parent) |par|
-        try par.children.append(par.allocator, window);
-
+    server.next_window_generation += 1;
+    if (parent) |par| try par.children.ensureUnusedCapacity(par.allocator, 1);
+    window.composite_overlay = id == phx.Composite.overlay_id(server) and parent != null;
+    window.graphics_window = try server.display.create_window(window);
+    if (parent) |par| par.children.appendAssumeCapacity(window);
+    if (server.experimental_extensions) phx.Composite.update_window(window);
     return window;
 }
 
 /// Recursive
 pub fn destroy(self: *Self) void {
     self.deleting_self.store(true, .release);
+    self.server.remove_pointer_window(self);
+    phx.Damage.detach(self.server, @fromBackingInt(@backingInt(self.id)));
+    phx.Composite.remove_window(self);
 
-    // XXX: Ugly hack
+    // Children must be destroyed before the parent; the caller has
+    // retired the subtree XIDs via remove_from_owner_recursive.
+    while (self.children.items.len != 0) {
+        self.children.items[self.children.items.len - 1].destroy();
+    }
+    if (!self.server.shutting_down.load(.acquire)) {
+        var event = phx.event.Event{ .destroy_notify = .{ .event = self.id, .window = self.id } };
+        self.write_core_event_to_event_listeners(&event);
+    }
+    if (self.attributes.mapped) phx.Damage.report_ancestors(self);
+    if (self.parent) |parent| parent.remove_child(self);
+    // TODO: UnmapNotify, LeaveNotify and VisibilityNotify on destruction.
+
+    // The graphics thread recursively destroys its subtree. Flag the parent
+    // only once its protocol children no longer need their graphics objects.
     if (!self.server.shutting_down.load(.acquire))
         self.server.display.destroy_window(self);
-
-    if (self.parent) |parent|
-        parent.remove_child(self);
-
-    // TODO: trigger DestroyNotify event (first in children, then this window).
-    // TODO: Also do a UnmapWindow operation if the window is mapped, which triggers UnmapNotify event.
-    // TODO: Also trigger LeaveNotify and VisibilityNotify
-    for (self.children.items) |child| {
-        child.destroy();
-    }
 
     var property_it = self.properties.valueIterator();
     while (property_it.next()) |property| {
@@ -76,6 +93,9 @@ pub fn destroy(self: *Self) void {
 
     self.remove_event_listeners_from_clients();
 
+    if (self.input_shape) |rects| self.allocator.free(rects);
+    if (self.bounding_shape) |rects| self.allocator.free(rects);
+    if (self.clip_shape) |rects| self.allocator.free(rects);
     self.core_event_listeners.deinit(self.allocator);
     self.extension_event_listeners.deinit(self.allocator);
     self.properties.deinit(self.allocator);
@@ -580,6 +600,7 @@ pub fn write_core_event_to_event_listeners(self: *const Self, event: *phx.event.
         };
     }
 
+    if (self.composite_overlay) return;
     if (self.parent) |parent| {
         if (core_event_should_propagate_to_parent_substructure_notify(event.any.code))
             parent.write_core_event_to_substructure_notify_listeners(event);
@@ -603,15 +624,21 @@ fn write_core_event_to_substructure_notify_listeners(self: *const Self, event: *
         };
     }
 
-    if (self.parent) |parent|
-        parent.write_core_event_to_substructure_notify_listeners(event);
+    // Structure notifications are delivered to the immediate parent, not
+    // recursively to all ancestors.
 }
 
 /// Per X11 spec, device events (key/button/motion) propagate from the source
 /// window up through ancestors until a window has a listener with a matching
 /// event mask, or until an intervening window's do_not_propagate_mask blocks
 /// further propagation.
+pub const DeviceRecipient = struct { client: *phx.Client, window: *Self, mask: phx.core.EventMask };
+
 pub fn dispatch_device_event(source: *Self, event: *phx.event.Event, root_pos: @Vector(2, i32)) void {
+    _ = source.dispatch_device_event_filtered(event, root_pos, null);
+}
+
+pub fn dispatch_device_event_filtered(source: *Self, event: *phx.event.Event, root_pos: @Vector(2, i32), only: ?*phx.Client) ?DeviceRecipient {
     var current: ?*Self = source;
     var child: x11.WindowId = .none;
     while (current) |w| {
@@ -621,9 +648,11 @@ pub fn dispatch_device_event(source: *Self, event: *phx.event.Event, root_pos: @
         set_device_event_target(event, w.id, child, event_x, event_y);
 
         var delivered = false;
+        var recipient: ?DeviceRecipient = null;
         for (w.core_event_listeners.items) |*listener| {
             if (!core_event_mask_matches_event_code(listener.event_mask, event.any.code, event))
                 continue;
+            if (only != null and only != listener.client) { delivered = true; continue; }
             listener.client.write_event(event) catch |err| {
                 std.log.err(
                     "Failed to write (buffer) core event of type \"{s}\" to client {d}, error: {s}",
@@ -632,17 +661,19 @@ pub fn dispatch_device_event(source: *Self, event: *phx.event.Event, root_pos: @
                 continue;
             };
             delivered = true;
+            if (recipient == null) recipient = .{ .client = listener.client, .window = w, .mask = listener.event_mask };
         }
-        if (delivered) return;
+        if (delivered) return recipient;
 
-        if (event_blocked_by_do_not_propagate(event.any.code, w.attributes.do_not_propagate_mask)) return;
+        if (event_blocked_by_do_not_propagate(event.any.code, w.attributes.do_not_propagate_mask)) return null;
 
         child = w.id;
         current = w.parent;
     }
+    return null;
 }
 
-fn set_device_event_target(event: *phx.event.Event, event_window: x11.WindowId, child_window: x11.WindowId, event_x: i16, event_y: i16) void {
+pub fn set_device_event_target(event: *phx.event.Event, event_window: x11.WindowId, child_window: x11.WindowId, event_x: i16, event_y: i16) void {
     switch (event.any.code) {
         inline .key_press, .key_release, .button_press, .button_release, .motion_notify => |tag| {
             const variant = &@field(event, @tagName(tag));
@@ -755,13 +786,11 @@ const RedirectListener = struct {
 };
 
 pub fn get_substructure_redirect_listener_parent_window(self: *const Self) ?RedirectListener {
-    var parent = self.parent;
-    while (parent) |par| {
+    if (self.parent) |par| {
         for (par.core_event_listeners.items) |*event_listener| {
             if (event_listener.event_mask.substructure_redirect)
                 return .{ .client = event_listener.client, .window = par };
         }
-        parent = par.parent;
     }
     return null;
 }
@@ -806,6 +835,7 @@ pub fn core_event_mask_matches_event_code(event_mask: phx.core.EventMask, event_
         .graphics_exposure => return false, // Delivered directly to the requesting client, not via window event mask
         .no_exposure => return false, // Delivered directly to the requesting client, not via window event mask
         .create_notify => return false, // This only applies to parents
+        .destroy_notify => return event_mask.structure_notify,
         .unmap_notify => return event_mask.structure_notify,
         .map_notify => return event_mask.structure_notify,
         .map_request => return false, // This only applies to the substructure redirect parent (client)
@@ -838,6 +868,7 @@ inline fn core_event_should_propagate_to_parent_substructure_notify(event_code: 
         .graphics_exposure => false, // Sent directly to the requesting client
         .no_exposure => false, // Sent directly to the requesting client
         .create_notify => true,
+        .destroy_notify => true,
         .unmap_notify => true,
         .map_notify => true,
         .map_request => false,
@@ -994,9 +1025,7 @@ fn remove_event_listeners_from_clients(self: *Self) void {
 }
 
 fn remove_child(self: *Self, child_to_remove: *Self) void {
-    if (self.deleting_self.load(.acquire))
-        return;
-
+    // Children must unlink even while their parent is being destroyed.
     for (self.children.items, 0..) |child, i| {
         if (child == child_to_remove) {
             _ = self.children.orderedRemove(i);
@@ -1039,9 +1068,13 @@ pub fn get_map_state(self: *const Self) phx.core.MapState {
     return .viewable;
 }
 
-pub fn get_bpp(_: *const Self) u8 {
-    // TODO: Get value from colormap visual?
-    return 24;
+pub fn get_bpp(self: *const Self) u8 {
+    return switch (self.attributes.depth) {
+        0, 1 => self.attributes.depth,
+        4, 8 => 8,
+        15, 16 => 16,
+        else => 32,
+    };
 }
 
 // XXX: Optimize
@@ -1061,7 +1094,7 @@ pub fn get_absolute_position(self: *const Self) @Vector(2, i32) {
 /// redirect listener tries to map. Pass `null` for server-internal maps (e.g.
 /// the automatic remap after a ReparentWindow) which should never be
 /// redirected.
-pub fn map(self: *Self, requester: ?*phx.Client) void {
+pub fn map(self: *Self, requester: ?*phx.Client) !void {
     if (self.attributes.mapped)
         return;
 
@@ -1087,9 +1120,8 @@ pub fn map(self: *Self, requester: ?*phx.Client) void {
         }
     }
 
+    try self.server.display.set_window_mapped(self, true);
     self.attributes.mapped = true;
-    self.graphics_window.mapped = true; // XXX: Technically a race condition, but who cares
-    self.server.display.set_dirty();
 
     var map_notify_event = phx.event.Event{
         .map_notify = .{
@@ -1111,6 +1143,7 @@ pub fn map(self: *Self, requester: ?*phx.Client) void {
         },
     };
     self.write_core_event_to_event_listeners(&expose_event);
+    if (self.attributes.class != .input_only) phx.Damage.report_full(self.server, phx.Drawable.init_window(self));
 
     // TODO: Should this also be done in destroy? to move cursor window when a window is destroyed.
     // Or do that in a unmap function and call unmap from destroy
@@ -1124,14 +1157,15 @@ pub fn map(self: *Self, requester: ?*phx.Client) void {
     }
 }
 
-pub fn unmap(self: *Self, from_configure: bool) void {
+pub fn unmap(self: *Self, from_configure: bool) !void {
     if (!self.attributes.mapped)
         return;
 
+    try self.server.display.set_window_mapped(self, false);
     self.attributes.mapped = false;
-    self.graphics_window.mapped = false;
-    self.server.display.set_dirty();
+    phx.Damage.report_ancestors(self);
 
+    self.server.release_unviewable_pointer_grab();
     revert_input_focus_if_unviewable(self.server);
 
     var unmap_notify_event = phx.event.Event{
@@ -1175,19 +1209,25 @@ pub fn reparent(self: *Self, new_parent: *Self, x: i16, y: i16) ReparentError!vo
     if (self == new_parent or self.is_ancestor_of(new_parent)) return error.InvalidParent;
     if (self.attributes.class == .input_output and new_parent.attributes.class == .input_only) return error.InvalidParent;
 
-    const was_mapped = self.attributes.mapped;
-    if (was_mapped) self.unmap(false);
-
     const old_parent = self.parent.?;
+    if (old_parent != new_parent) try new_parent.children.ensureUnusedCapacity(new_parent.allocator, 1);
+    const was_mapped = self.attributes.mapped;
+    if (was_mapped) try self.unmap(false);
+
     if (old_parent != new_parent) {
+        self.server.display.move_in_tree(self, new_parent, null) catch |err| {
+            if (was_mapped) try self.map(null);
+            return err;
+        };
         old_parent.remove_child(self);
-        try new_parent.children.append(new_parent.allocator, self);
+        new_parent.children.appendAssumeCapacity(self);
         self.parent = new_parent;
+        if (self.server.experimental_extensions) phx.Composite.update_window(self);
     }
 
     self.attributes.geometry.x = x;
     self.attributes.geometry.y = y;
-    self.server.display.configure_window(self, self.attributes.geometry);
+    try self.server.display.configure_window(self, self.attributes.geometry);
 
     var reparent_notify_event = phx.event.Event{
         .reparent_notify = .{
@@ -1207,9 +1247,54 @@ pub fn reparent(self: *Self, new_parent: *Self, x: i16, y: i16) ReparentError!vo
         old_parent.write_core_event_to_substructure_notify_listeners(&event_for_old_parent);
     }
 
-    if (was_mapped) self.map(null);
+    if (was_mapped) try self.map(null);
 
+    self.server.release_unviewable_pointer_grab();
     revert_input_focus_if_unviewable(self.server);
+}
+
+/// X11 child lists are in bottom-to-top stacking order.
+pub fn restack(self: *Self, sibling: ?*Self, mode: u8) !bool {
+    const parent = self.parent orelse return false;
+    const items = parent.children.items;
+    const idx = std.mem.indexOfScalar(*Self, items, self).?;
+    const sib_idx = if (sibling) |sib| std.mem.indexOfScalar(*Self, items, sib).? else idx;
+    var covered = false;
+    var covers = false;
+    if (mode >= 2 and self.attributes.mapped) {
+        for (items, 0..) |other, i| {
+            if (i == idx or !other.attributes.mapped or (sibling != null and i != sib_idx)) continue;
+            const a = self.attributes.geometry;
+            const b = other.attributes.geometry;
+            const ab: i32 = 2 * @as(i32, self.attributes.border_width);
+            const bb: i32 = 2 * @as(i32, other.attributes.border_width);
+            if (a.x >= b.x + @as(i32, @intCast(b.width)) + bb or b.x >= a.x + @as(i32, @intCast(a.width)) + ab or
+                a.y >= b.y + @as(i32, @intCast(b.height)) + bb or b.y >= a.y + @as(i32, @intCast(a.height)) + ab) continue;
+            if (i > idx) covered = true else covers = true;
+        }
+    }
+    const to = switch (mode) {
+        0 => if (sibling != null) sib_idx + @intFromBool(idx > sib_idx) else items.len - 1,
+        1 => if (sibling != null) sib_idx - @intFromBool(idx < sib_idx) else 0,
+        2 => if (covered) items.len - 1 else idx,
+        3 => if (covers) 0 else idx,
+        4 => if (covered) items.len - 1 else if (covers) 0 else idx,
+        else => unreachable,
+    };
+    if (to == idx) return false;
+    const next = if (to == items.len - 1) null else items[to + @intFromBool(idx < to)];
+    try self.server.display.move_in_tree(self, parent, next);
+    _ = parent.children.orderedRemove(idx);
+    parent.children.insertAssumeCapacity(to, self);
+    phx.Damage.report_ancestors(self);
+    return true;
+}
+
+pub fn sibling_below(self: *Self) x11.WindowId {
+    const parent = self.parent orelse return .none;
+    const items = parent.children.items;
+    const idx = std.mem.indexOfScalar(*Self, items, self).?;
+    return if (idx > 0) items[idx - 1].id else .none;
 }
 
 /// Returns |root_window| if no window matches
@@ -1218,21 +1303,52 @@ pub fn get_window_at_position(root_window: *phx.Window, pos: @Vector(2, i32), re
 }
 
 fn get_window_at_position_recursive(self: *phx.Window, geometry: phx.Geometry, pos: @Vector(2, i32), relative_pos: *@Vector(2, i32)) *phx.Window {
-    const child_len: isize = @intCast(self.children.items.len);
-    var i: isize = child_len - 1;
-    while (i >= 0) : (i -= 1) {
-        var child_window = self.children.items[@intCast(i)];
-        if (!child_window.attributes.mapped)
-            continue;
-
-        const sub_geometry = child_window.attributes.geometry.get_sub_geometry(geometry);
-        if (sub_geometry.contains_point(pos))
-            return child_window.get_window_at_position_recursive(sub_geometry, pos, relative_pos);
+    // Overlay is always above ordinary siblings, independent of stack requests.
+    for ([_]bool{ true, false }) |overlay_pass| {
+        var i: usize = self.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            const child = self.children.items[i];
+            if (child.composite_overlay != overlay_pass or !child.attributes.mapped) continue;
+            const origin = child.get_absolute_position();
+            const cg = child.attributes.geometry;
+            const left = @max(origin[0], geometry.x);
+            const top = @max(origin[1], geometry.y);
+            const right = @min(origin[0] + @as(i32, @intCast(cg.width)), geometry.x + @as(i32, @intCast(geometry.width)));
+            const bottom = @min(origin[1] + @as(i32, @intCast(cg.height)), geometry.y + @as(i32, @intCast(geometry.height)));
+            if (pos[0] < left or pos[0] >= right or pos[1] < top or pos[1] >= bottom) continue;
+            const sub_geometry = phx.Geometry{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
+            if (!child.accepts_input(pos - origin)) continue;
+            return child.get_window_at_position_recursive(sub_geometry, pos, relative_pos);
+        }
     }
-
-    // TODO: This should be relative to window origin
-    relative_pos.* = pos - @Vector(2, i32){ geometry.x, geometry.y };
+    relative_pos.* = pos - self.get_absolute_position();
     return self;
+}
+
+pub fn accepts_input(self: *const Self, pos: @Vector(2, i32)) bool {
+    const g = self.attributes.geometry;
+    if (pos[0] < 0 or pos[1] < 0 or pos[0] >= @as(i32, @intCast(g.width)) or pos[1] >= @as(i32, @intCast(g.height))) return false;
+    for ([_]?[]const phx.Render.Rectangle{ self.bounding_shape, self.input_shape }) |shape| {
+        if (shape) |rects| {
+            var inside = false;
+            for (rects) |r| {
+                if (pos[0] >= r.x and pos[1] >= r.y and pos[0] < @as(i32, r.x) + r.width and pos[1] < @as(i32, r.y) + r.height) { inside = true; break; }
+            }
+            if (!inside) return false;
+        }
+    }
+    return true;
+}
+
+pub fn refresh_pointer(server: *phx.Server) void {
+    const pos: @Vector(2, i32) = .{ server.cursor_x, server.cursor_y };
+    var rel: @Vector(2, i32) = undefined;
+    const next = get_window_at_position(server.root_window, pos, &rel);
+    if (server.current_cursor_window != next) {
+        dispatch_crossing(server.current_cursor_window, next, server.get_timestamp_milliseconds(), pos, server.current_key_but_mask, server.root_window.id);
+        server.current_cursor_window = next;
+    }
 }
 
 pub const Attributes = struct {

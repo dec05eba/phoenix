@@ -19,6 +19,12 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
     };
 
     return switch (minor_opcode) {
+        .create_window => create_window(request_context),
+        .destroy_window => destroy_window(request_context),
+        .create_context_attribs_arb => create_context_attribs_arb(request_context),
+        .create_pixmap => create_pixmap(request_context),
+        .destroy_pixmap => destroy_pixmap(request_context),
+        .create_new_context => create_new_context(request_context),
         .create_context => create_context(request_context),
         .destroy_context => destroy_context(request_context),
         .is_direct => is_direct(request_context),
@@ -30,6 +36,155 @@ pub fn handle_request(request_context: *phx.RequestContext) !void {
         .set_client_info_arb => set_client_info_arb(request_context),
         .set_client_info2_arb => set_client_info2_arb(request_context),
     };
+}
+
+// Experimental FBConfig IDs must match the order in GetFBConfigs. There
+// are 2 double-buffer * 3 depth-buffer * 2 stencil variants per alpha size.
+const experimental_fbconfig_base: u32 = 0x100;
+const experimental_fbconfig_count: u32 = 24;
+const GLX_TEXTURE_FORMAT_NONE_EXT: u32 = 0x20D8;
+const GLX_TEXTURE_FORMAT_RGB_EXT: u32 = 0x20D9;
+const GLX_TEXTURE_FORMAT_RGBA_EXT: u32 = 0x20DA;
+
+fn config_has_alpha(id: u32) ?bool {
+    if (id < experimental_fbconfig_base or id >= experimental_fbconfig_base + experimental_fbconfig_count) return null;
+    return id - experimental_fbconfig_base < 12;
+}
+
+fn create_window(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.CreateWindow, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.num_attributes != r.attributes.items.len or @as(usize, r.length) != 6 + 2 * r.attributes.items.len) return ctx.client.write_error(ctx, .length, 0);
+    if (!ctx.server.experimental_extensions) return ctx.client.write_error(ctx, .implementation, 0);
+    if (r.screen != ctx.server.screen) return ctx.client.write_error(ctx, .value, @backingInt(r.screen));
+    const alpha = config_has_alpha(r.fbconfig) orelse return ctx.client.write_error(ctx, .glx_fbconfig, r.fbconfig);
+    const window = ctx.server.get_window(r.window) orelse return ctx.client.write_error(ctx, .window, @backingInt(r.window));
+    const depth: u8 = if (alpha) 32 else 24;
+    if (window.attributes.class != .input_output or window.attributes.depth != depth or window.attributes.visual.id != (if (alpha) phx.Server.screen_argb_visual_id else phx.Server.screen_true_color_visual_id))
+        return ctx.client.write_error(ctx, .match, @backingInt(r.window));
+    // GLX 1.3 defines no standard CreateWindow attributes.
+    if (r.attributes.items.len != 0) return ctx.client.write_error(ctx, .value, r.attributes.items[0].type);
+    try ctx.client.add_glx_window(r.glx_window, .{ .window_id = window.id, .generation = window.generation, .fbconfig_id = r.fbconfig });
+}
+
+fn destroy_window(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.DestroyWindow, ctx.allocator);
+    defer req.deinit();
+    const id = req.request.glx_window;
+    if (!ctx.server.experimental_extensions) return ctx.client.write_error(ctx, .implementation, 0);
+    const resource = ctx.client.get_resource(id.to_id()) orelse return ctx.client.write_error(ctx, .glx_window, @backingInt(id));
+    if (std.meta.activeTag(resource.*) != .glx_window) return ctx.client.write_error(ctx, .glx_window, @backingInt(id));
+    // A stale alias can still be explicitly freed; the core window is untouched.
+    ctx.client.remove_resource(id.to_id());
+}
+
+fn create_context_attribs_arb(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.CreateContextAttribsArb, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.num_attributes != r.attributes.items.len or @as(usize, r.length) != 7 + 2 * r.attributes.items.len) return ctx.client.write_error(ctx, .length, 0);
+    if (!ctx.server.experimental_extensions or !r.is_direct) return ctx.client.write_error(ctx, .implementation, 0);
+    if (r.screen != ctx.server.screen) return ctx.client.write_error(ctx, .value, @backingInt(r.screen));
+    const alpha = config_has_alpha(r.fbconfig) orelse return ctx.client.write_error(ctx, .glx_fbconfig, r.fbconfig);
+    if (@backingInt(r.share_list) != 0) {
+        const shared = ctx.server.get_glx_context(r.share_list) orelse return ctx.client.write_error(ctx, .glx_context, @backingInt(r.share_list));
+        if (!shared.is_direct) return ctx.client.write_error(ctx, .match, @backingInt(r.share_list));
+    }
+    var major: u32 = 1;
+    var minor: u32 = 0;
+    var flags: u32 = 0;
+    var profile: u32 = 0;
+    var explicit_profile = false;
+    for (r.attributes.items) |attribute| switch (attribute.type) {
+        0x2091 => major = attribute.value,
+        0x2092 => minor = attribute.value,
+        0x2094 => flags = attribute.value,
+        0x9126 => { profile = attribute.value; explicit_profile = true; },
+        else => return ctx.client.write_error(ctx, .value, attribute.type),
+    };
+    // Only desktop GL, debug and forward-compatible flags are handled here.
+    // Mesa validates actual version availability before creating its context.
+    const max_minor: u32 = switch (major) { 1 => 5, 2 => 1, 3 => 3, 4 => 6, else => return ctx.client.write_error(ctx, .match, major) };
+    if (minor > max_minor) return ctx.client.write_error(ctx, .match, minor);
+    if ((flags & ~@as(u32, 3)) != 0) return ctx.client.write_error(ctx, .value, flags);
+    if ((flags & 2) != 0 and major < 3) return ctx.client.write_error(ctx, .match, flags);
+    if (major > 3 or (major == 3 and minor >= 2)) {
+        if (!explicit_profile) profile = 1; // core profile default
+        if (profile != 1 and profile != 2) return ctx.client.write_error(ctx, .glx_profile, profile);
+    } else profile = 0; // GLX_ARB_create_context_profile ignores this below 3.2
+    const visual = ctx.server.get_visual_by_id(if (alpha) phx.Server.screen_argb_visual_id else phx.Server.screen_true_color_visual_id) orelse unreachable;
+    try ctx.client.add_glx_context(.{ .id = r.context, .visual = visual, .is_direct = true,
+        .fbconfig_id = r.fbconfig, .requested_major = major, .requested_minor = minor,
+        .requested_flags = flags, .requested_profile = profile });
+}
+
+fn create_pixmap(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.CreatePixmap, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (r.num_attributes != r.attributes.items.len) return ctx.client.write_error(ctx, .length, 0);
+    if (!ctx.server.experimental_extensions) return ctx.client.write_error(ctx, .implementation, 0);
+    if (r.screen != ctx.server.screen) return ctx.client.write_error(ctx, .value, @backingInt(r.screen));
+    const alpha = config_has_alpha(r.fbconfig) orelse return ctx.client.write_error(ctx, .glx_fbconfig, r.fbconfig);
+    const pixmap = ctx.server.get_pixmap(r.pixmap) orelse return ctx.client.write_error(ctx, .pixmap, @backingInt(r.pixmap));
+    const expected_depth: u8 = if (alpha) 32 else 24;
+    if (pixmap.dmabuf_data.depth != expected_depth or pixmap.dmabuf_data.bpp != 32) {
+        std.log.err("GLX CreatePixmap mismatch: pixmap=0x{x}, depth={d}, bpp={d}, config=0x{x}, expected depth={d}", .{ @backingInt(r.pixmap), pixmap.dmabuf_data.depth, pixmap.dmabuf_data.bpp, r.fbconfig, expected_depth });
+        return ctx.client.write_error(ctx, .match, @backingInt(r.pixmap));
+    }
+
+    var format: u32 = GLX_TEXTURE_FORMAT_NONE_EXT;
+    var target: u32 = GLX_TEXTURE_2D_EXT;
+    for (r.attributes.items) |attribute| {
+        switch (attribute.type) {
+            0x20D5 => format = attribute.value,
+            0x20D6 => target = attribute.value,
+            0x20D7 => if (attribute.value != 0) return ctx.client.write_error(ctx, .match, attribute.value),
+            else => return ctx.client.write_error(ctx, .value, attribute.type),
+        }
+    }
+    if (target != GLX_TEXTURE_2D_EXT and target != 0x20DB and target != 0x20DD)
+        return ctx.client.write_error(ctx, .match, target);
+    if (target == 0x20DB and pixmap.dmabuf_data.height != 1)
+        return ctx.client.write_error(ctx, .match, target);
+    if (format != GLX_TEXTURE_FORMAT_NONE_EXT and format != GLX_TEXTURE_FORMAT_RGB_EXT and format != GLX_TEXTURE_FORMAT_RGBA_EXT)
+        return ctx.client.write_error(ctx, .match, format);
+    // A SHM pixmap cannot use the existing DRI3 exporter; fail explicitly.
+    if (format != GLX_TEXTURE_FORMAT_NONE_EXT and pixmap.shm_segment != null)
+        return ctx.client.write_error(ctx, .match, @backingInt(r.pixmap));
+
+    var drawable = phx.GlxDrawable.init_pixmap(pixmap, r.fbconfig, format, target);
+    errdefer drawable.deinit();
+    try ctx.client.add_glx_pixmap(r.glx_pixmap, drawable);
+}
+
+fn destroy_pixmap(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.DestroyPixmap, ctx.allocator);
+    defer req.deinit();
+    const id = req.request.glx_pixmap;
+    if (!ctx.server.experimental_extensions) return ctx.client.write_error(ctx, .implementation, 0);
+    const resource = ctx.client.get_resource(id.to_id()) orelse return ctx.client.write_error(ctx, .glx_pixmap, @backingInt(id));
+    if (std.meta.activeTag(resource.*) != .glx_pixmap) return ctx.client.write_error(ctx, .glx_pixmap, @backingInt(id));
+    resource.deinit();
+    ctx.client.remove_resource(id.to_id());
+}
+
+fn create_new_context(ctx: *phx.RequestContext) !void {
+    var req = try ctx.client.read_request(Request.CreateNewContext, ctx.allocator);
+    defer req.deinit();
+    const r = req.request;
+    if (!ctx.server.experimental_extensions or !r.is_direct) return ctx.client.write_error(ctx, .implementation, 0);
+    if (r.screen != ctx.server.screen) return ctx.client.write_error(ctx, .value, @backingInt(r.screen));
+    const alpha = config_has_alpha(r.fbconfig) orelse return ctx.client.write_error(ctx, .glx_fbconfig, r.fbconfig);
+    if (r.render_type != 0x8014) return ctx.client.write_error(ctx, .match, r.render_type); // GLX_RGBA_TYPE
+    if (@backingInt(r.share_list) != 0) {
+        const shared = ctx.server.get_glx_context(r.share_list) orelse return ctx.client.write_error(ctx, .glx_context, @backingInt(r.share_list));
+        if (!shared.is_direct) return ctx.client.write_error(ctx, .match, @backingInt(r.share_list));
+    }
+    const visual = ctx.server.get_visual_by_id(if (alpha) phx.Server.screen_argb_visual_id else phx.Server.screen_true_color_visual_id) orelse unreachable;
+    // Mesa owns the actual direct rendering context and share group.
+    try ctx.client.add_glx_context(.{ .id = r.context, .visual = visual, .is_direct = true, .fbconfig_id = r.fbconfig });
 }
 
 fn create_context(request_context: *phx.RequestContext) !void {
@@ -66,7 +221,7 @@ fn destroy_context(request_context: *phx.RequestContext) !void {
     var req = try request_context.client.read_request(Request.DestroyContext, request_context.allocator);
     defer req.deinit();
 
-    var glx_context = request_context.server.get_glx_context(req.request.context) orelse {
+    const glx_context = request_context.server.get_glx_context(req.request.context) orelse {
         std.log.err("Received invalid glx context {d} in GlxDestroyContext request", .{req.request.context});
         return request_context.client.write_error(request_context, .glx_context, @backingInt(req.request.context));
     };
@@ -146,7 +301,7 @@ fn get_visual_configs(request_context: *phx.RequestContext) !void {
             for (depth_size_values) |depth_size| {
                 for (stencil_size_values) |stencil_size| {
                     visuals[i] = .{
-                        .visual = screen_visual.id,
+                        .visual = if (request_context.server.experimental_extensions and alpha_size != 0) phx.Server.screen_argb_visual_id else screen_visual.id,
                         .class = @backingInt(screen_visual.class),
                         .rgba = .true,
                         .red_size = screen_visual.bits_per_color_component,
@@ -199,6 +354,20 @@ fn query_server_string(request_context: *phx.RequestContext) !void {
         .version => result_string.appendSlice(allocator, server_version_str ++ "\x00") catch unreachable,
         .extensions => {
             for (extensions) |extension| {
+                // Experimental context handler accepts only desktop GL version,
+                // debug/forward-compatible flags and desktop profiles.
+                if (request_context.server.experimental_extensions) {
+                    const unsupported_context_extensions = [_][]const u8{
+                        "GLX_ARB_context_flush_control", "GLX_ARB_create_context_no_error",
+                        "GLX_ARB_create_context_robustness", "GLX_EXT_create_context_es2_profile",
+                        "GLX_EXT_create_context_es_profile", "GLX_EXT_no_config_context",
+                    };
+                    var supported = true;
+                    for (unsupported_context_extensions) |unsupported| {
+                        if (std.mem.eql(u8, extension, unsupported)) supported = false;
+                    }
+                    if (!supported) continue;
+                }
                 result_string.appendSlice(allocator, extension) catch unreachable;
                 result_string.append(allocator, ' ') catch unreachable;
             }
@@ -250,7 +419,7 @@ fn get_fb_configs(request_context: *phx.RequestContext) !void {
 
     const num_fbconfigs = alpha_size_values.len * double_buffer_values.len * depth_size_values.len * stencil_size_values.len;
 
-    var buffer: [8192]u8 = undefined;
+    var buffer: [16384]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buffer);
     const allocator = fba.allocator();
 
@@ -258,7 +427,8 @@ fn get_fb_configs(request_context: *phx.RequestContext) !void {
     defer properties.deinit(allocator);
 
     // TODO: Associate fbconfig with a window when creating a regular window as well
-    var fbconfig_id: x11.Card32 = 0;
+    const experimental = request_context.server.experimental_extensions;
+    var fbconfig_id: x11.Card32 = if (experimental) experimental_fbconfig_base else 0;
     var num_properties: x11.Card32 = 0;
     for (alpha_size_values) |alpha_size| {
         for (double_buffer_values) |double_buffer| {
@@ -267,14 +437,14 @@ fn get_fb_configs(request_context: *phx.RequestContext) !void {
                     const properties_size_start: u32 = @intCast(properties.items.len);
 
                     if (server_glx_version >= version_1_3) {
-                        properties.append(allocator, .{ .type = .visual_id, .value = @backingInt(screen_visual.id) }) catch unreachable;
+                        properties.append(allocator, .{ .type = .visual_id, .value = @backingInt(if (experimental and alpha_size != 0) phx.Server.screen_argb_visual_id else screen_visual.id) }) catch unreachable;
                         switch (screen_visual.class) {
                             .true_color => properties.append(allocator, .{ .type = .x_visual_type, .value = GLX_TRUE_COLOR }) catch unreachable,
                         }
                         properties.append(allocator, .{ .type = .fbconfig_id, .value = fbconfig_id }) catch unreachable;
                     }
 
-                    properties.append(allocator, .{ .type = .rgba, .value = @intFromBool(alpha_size > 0) }) catch unreachable;
+                    properties.append(allocator, .{ .type = .rgba, .value = @intFromBool(experimental or alpha_size > 0) }) catch unreachable;
                     properties.append(allocator, .{ .type = .red_size, .value = screen_visual.bits_per_color_component }) catch unreachable;
                     properties.append(allocator, .{ .type = .green_size, .value = screen_visual.bits_per_color_component }) catch unreachable;
                     properties.append(allocator, .{ .type = .blue_size, .value = screen_visual.bits_per_color_component }) catch unreachable;
@@ -291,6 +461,19 @@ fn get_fb_configs(request_context: *phx.RequestContext) !void {
                     properties.append(allocator, .{ .type = .aux_buffers, .value = 0 }) catch unreachable;
                     properties.append(allocator, .{ .type = .level, .value = 0 }) catch unreachable;
 
+                    if (experimental) {
+                        properties.append(allocator, .{ .type = .drawable_type, .value = GLX_WINDOW_BIT | GLX_PIXMAP_BIT }) catch unreachable;
+                        properties.append(allocator, .{ .type = .render_type, .value = 1 }) catch unreachable; // GLX_RGBA_BIT
+                        properties.append(allocator, .{ .type = .x_renderable, .value = 1 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .config_caveat, .value = GLX_NONE }) catch unreachable;
+                        properties.append(allocator, .{ .type = .bind_to_texture_rgb_ext, .value = 1 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .bind_to_texture_rgba_ext, .value = 1 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .bind_to_mipmap_texture_ext, .value = 0 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .bind_to_texture_targets_ext, .value = 7 }) catch unreachable; // 1D | 2D | rectangle (direct Mesa)
+                        properties.append(allocator, .{ .type = .y_inverted_ext, .value = 1 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .sample_buffers, .value = 0 }) catch unreachable;
+                        properties.append(allocator, .{ .type = .samples, .value = 0 }) catch unreachable;
+                    }
                     const properties_size_end: u32 = @intCast(properties.items.len);
                     num_properties = properties_size_end - properties_size_start;
                     fbconfig_id += 1;
@@ -318,25 +501,29 @@ fn get_drawable_attributes(request_context: *phx.RequestContext) !void {
     };
     const geometry = glx_drawable.get_geometry();
 
-    // TODO: Implement for non-window types
-    std.debug.assert(std.meta.activeTag(glx_drawable.item) == .window);
+    const is_pixmap = std.meta.activeTag(glx_drawable.item) == .pixmap;
 
+    const config_id = if (!is_pixmap and glx_drawable.fbconfig_id == 0 and request_context.server.experimental_extensions)
+        experimental_fbconfig_base + @as(u32, if (glx_drawable.item.window.attributes.depth == 32) 0 else 12)
+    else glx_drawable.fbconfig_id;
     // TODO: Check version?? why doesn't xorg server do that
     var properties = [_]FbAttributePair{
-        .{ .type = .y_inverted_ext, .value = @intFromBool(false) },
+        .{ .type = .y_inverted_ext, .value = @intFromBool(is_pixmap) },
         .{ .type = .width, .value = @intCast(geometry.width) },
         .{ .type = .height, .value = @intCast(geometry.height) },
         .{ .type = .screen, .value = @backingInt(request_context.server.screen) },
-        .{ .type = .texture_target_ext, .value = GLX_TEXTURE_2D_EXT },
+        .{ .type = .texture_target_ext, .value = glx_drawable.texture_target },
         .{ .type = .event_mask, .value = 0 }, // TODO: Return a real value
-        .{ .type = .fbconfig_id, .value = 0 }, // TODO: Return a real value
+        .{ .type = .fbconfig_id, .value = config_id },
         .{ .type = .stereo_tree_ext, .value = @intFromBool(false) },
-        .{ .type = .drawable_type, .value = GLX_WINDOW_BIT },
+        .{ .type = .drawable_type, .value = if (is_pixmap) GLX_PIXMAP_BIT else GLX_WINDOW_BIT },
+        .{ .type = .texture_format_ext, .value = glx_drawable.texture_format },
+        .{ .type = .mipmap_texture_ext, .value = 0 },
     };
 
     var rep = Reply.GetDrawableAttributes{
         .sequence_number = request_context.sequence_number,
-        .properties = .{ .items = &properties },
+        .properties = .{ .items = if (is_pixmap) &properties else properties[0..9] },
     };
     try request_context.client.write_reply(&rep);
 }
@@ -363,6 +550,9 @@ fn set_client_info2_arb(request_context: *phx.RequestContext) !void {
 
 const MinorOpcode = enum(x11.Card8) {
     create_context = 3,
+    create_pixmap = 22,
+    destroy_pixmap = 23,
+    create_new_context = 24,
     destroy_context = 4,
     is_direct = 6,
     query_version = 7,
@@ -371,6 +561,9 @@ const MinorOpcode = enum(x11.Card8) {
     get_fb_configs = 21,
     get_drawable_attributes = 29,
     set_client_info_arb = 33,
+    create_window = 31,
+    destroy_window = 32,
+    create_context_attribs_arb = 34,
     set_client_info2_arb = 35,
 };
 
@@ -465,6 +658,7 @@ const FbAttributeType = enum(x11.Card32) {
     x_visual_type = 0x22,
     drawable_type = 0x8010,
     render_type = 0x8011,
+    x_renderable = 0x8012,
     visual_id = 0x800B,
     screen = 0x800C,
     rgba_type = 0x8014,
@@ -476,7 +670,13 @@ const FbAttributeType = enum(x11.Card32) {
     pbuffer_height = 0x8040,
     pbuffer_width = 0x8041,
     // TODO: Is this part of GLX 1.3?
+    bind_to_texture_rgb_ext = 0x20D0,
+    bind_to_texture_rgba_ext = 0x20D1,
+    bind_to_mipmap_texture_ext = 0x20D2,
+    bind_to_texture_targets_ext = 0x20D3,
     y_inverted_ext = 0x20D4,
+    texture_format_ext = 0x20D5,
+    mipmap_texture_ext = 0x20D7,
     texture_target_ext = 0x20D6,
     event_mask = 0x801F,
     fbconfig_id = 0x8013,
@@ -486,6 +686,8 @@ const FbAttributeType = enum(x11.Card32) {
     sample_buffers = 0x186a0,
     samples = 0x186a1,
 };
+
+const RawAttributePair = struct { type: x11.Card32, value: x11.Card32 };
 
 const FbAttributePair = extern struct {
     type: FbAttributeType,
@@ -541,6 +743,73 @@ fn null_term_to_slice(str: []const u8) []const u8 {
 }
 
 pub const Request = struct {
+    pub const CreateWindow = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .create_window,
+        length: x11.Card16,
+        screen: x11.ScreenId,
+        fbconfig: x11.Card32,
+        window: x11.WindowId,
+        glx_window: DrawableId,
+        num_attributes: x11.Card32,
+        attributes: x11.ListOf(RawAttributePair, .{ .length_field = "length", .length_field_type = .request_remainder }),
+    };
+
+    pub const DestroyWindow = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .destroy_window,
+        length: x11.Card16,
+        glx_window: DrawableId,
+    };
+
+    pub const CreateContextAttribsArb = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .create_context_attribs_arb,
+        length: x11.Card16,
+        context: ContextId,
+        fbconfig: x11.Card32,
+        screen: x11.ScreenId,
+        share_list: ContextId,
+        is_direct: bool,
+        pad1: x11.Card8,
+        pad2: x11.Card16,
+        num_attributes: x11.Card32,
+        attributes: x11.ListOf(RawAttributePair, .{ .length_field = "length", .length_field_type = .request_remainder }),
+    };
+
+    pub const CreatePixmap = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .create_pixmap,
+        length: x11.Card16,
+        screen: x11.ScreenId,
+        fbconfig: x11.Card32,
+        pixmap: x11.PixmapId,
+        glx_pixmap: DrawableId,
+        num_attributes: x11.Card32,
+        attributes: x11.ListOf(RawAttributePair, .{ .length_field = "length", .length_field_type = .request_remainder }),
+    };
+
+    pub const DestroyPixmap = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .destroy_pixmap,
+        length: x11.Card16,
+        glx_pixmap: DrawableId,
+    };
+
+    pub const CreateNewContext = struct {
+        major_opcode: phx.opcode.Major = .glx,
+        minor_opcode: MinorOpcode = .create_new_context,
+        length: x11.Card16,
+        context: ContextId,
+        fbconfig: x11.Card32,
+        screen: x11.ScreenId,
+        render_type: x11.Card32,
+        share_list: ContextId,
+        is_direct: bool,
+        pad1: x11.Card8,
+        pad2: x11.Card16,
+    };
+
     pub const CreateContext = struct {
         major_opcode: phx.opcode.Major = .glx,
         minor_opcode: MinorOpcode = .create_context,
